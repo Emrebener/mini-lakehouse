@@ -1,0 +1,9 @@
+# Throwaway spike: local secrets, data and environments. Never part of the repository.
+spike/
+
+# Local secrets
+.env
+
+# Python
+__pycache__/
+.venv/

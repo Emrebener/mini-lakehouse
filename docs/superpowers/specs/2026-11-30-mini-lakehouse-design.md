@@ -635,21 +635,27 @@ mini-lakehouse/
 columns beyond those named here; thresholds and their defaults where a default is given as
 "configurable"; how the Compose setup service is written; the fixture's exact content.
 
-**To verify at the start of the plan, each with a fallback:**
+**Verified on 2026-12-01 while writing the plan** (run, in the spike, with dbt on DuckDB 2.0.1):
+
+| Point | Result |
+|---|---|
+| One `MERGE` with several `WHEN MATCHED` branches on Iceberg | Works, one snapshot. The sync applies its change set this way. |
+| Computing a year's change set as a plain join | 15 to 17 s for 36.4M rows. Applying 195,632 changes took 1.7 s, so a changed year costs about 18 s, not the 42 s of a single `MERGE`. |
+| `dbt seed` into the Iceberg catalog | Works, and a second seed keeps the table. `dim_element` comes from a seed. |
+| `env_var` inside `catalogs.yml` | Works. Tests select their own warehouse this way. |
+| Partitioning a dbt-built table | A `post_hook` running `alter table {{ this }} set partitioned by (year(obs_date))` works and is safe to repeat. Files from the first build stay unpartitioned; later writes are partitioned. |
+| `remote-signing-enabled: false` | Works. The table config then carries vended credentials and no signer settings. |
+| Setup twice | A second bootstrap call returns 400. `GET /management/v1/info` reports `bootstrapped`, and `GET /management/v1/warehouse` lists warehouses, so the setup service checks first. Deleting an empty warehouse returns 204. |
+| dbt's file sizes on DuckDB 2.0.1 | The 36M-row table came out as one 103 MB file. The small files were a 1.5.4 effect. |
+| dbt's cross-database macros on DuckDB's official library | `datediff`, `date_trunc`, `dateadd`, `concat` and `safe_cast` work. |
+
+**Still open, each with a fallback** (the plan settles them in the task that needs them):
 
 | Open point | If it does not work |
 |---|---|
-| Applying inserts, updates and deletion marks in one `MERGE` with several `WHEN MATCHED` branches on Iceberg | Use two statements in one transaction, which is verified to be atomic. |
-| The speed of computing a change set for a full year as a plain join | Accept up to the measured 48 s per year, or compare one element at a time. |
-| `dbt seed` into the Iceberg catalog, for `dim_element` | Load the element list in Python as a RAW reference table through the sync. |
-| `env_var` inside `catalogs.yml`, so tests can select their own warehouse | Generate `catalogs.yml`, or declare a second catalog entry for tests. |
-| Partitioning dbt-built fact tables by year | Leave them unpartitioned in the first version and say so in the README. |
 | The mechanism for the daily refresh of two yearly partitions followed by one dbt build | A schedule that requests both years in one run, with `eager()` on the dbt assets as in `weather-pipeline`. |
 | `seaweedfs.localhost` resolving on a GitHub Actions runner | Add the name to the runner's hosts file in the workflow. |
-| `remote-signing-enabled: false` on the warehouse | Leave it at its default and note it in the README. |
 | The physical ranges and the `relationships` test against real 2024 to 2026 data | Set the ranges from the data, and downgrade a test to a warning only with a stated reason. |
-| dbt's small-file output on DuckDB 2.0.1 | It only changes the compaction threshold. |
-| dbt's cross-database macros on DuckDB's official library, for the ones the models use | Write the expression in plain DuckDB SQL instead of the macro. |
 
 ## 16. Out of scope
 

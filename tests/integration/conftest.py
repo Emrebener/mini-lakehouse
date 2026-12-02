@@ -8,6 +8,9 @@ import pytest
 
 from mini_lakehouse.lakehouse import CATALOG, connect
 from mini_lakehouse.settings import REPO_ROOT, Settings
+from mini_lakehouse.sync import sync_table
+from mini_lakehouse.tables import GHCN_DAILY
+from tests.support.ghcn_fixture import make_source
 
 MANAGEMENT_URL = "http://127.0.0.1:8181"
 
@@ -123,3 +126,34 @@ def con(test_settings):
     connection = connect(test_settings)
     yield connection
     connection.close()
+
+
+@pytest.fixture
+def lake(con):
+    """The test warehouse, emptied before the test."""
+    reset_lake(con)
+    return con
+
+
+@pytest.fixture
+def src(tmp_path):
+    """A NOAA-layout source (BASE data) under tmp_path."""
+    return make_source(tmp_path)
+
+
+@pytest.fixture
+def connect_fresh(test_settings):
+    """A zero-argument callable that opens a new connection to the test warehouse."""
+    return lambda: connect(test_settings)
+
+
+def sync_year(con, src, year, **kw):
+    return sync_table(
+        con,
+        GHCN_DAILY,
+        source_sql=src.observations_sql(year),
+        scope=src.year_scope(year),
+        label=f"year {year}",
+        max_delete_share=kw.pop("max_delete_share", 1.0),
+        **kw,
+    )

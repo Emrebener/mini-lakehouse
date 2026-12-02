@@ -194,6 +194,38 @@ updates and deletes between two dates.
   has no STS, so engines would hold a long-lived storage key.
 - **Lakekeeper's built-in SQL console.** It needs vended credentials (now available) and a CORS
   policy on the bucket. Not tried.
+- **Retries that cannot help (final review, M5).** The RAW assets' retry policy (three
+  retries, from 10 s) retries every error except `SourceError` and `DeleteGuardError`. So a
+  DuckDB `ConversionException` or `BinderException`, which a retry cannot fix, is retried three
+  times, and so is the writer lock's `TimeoutError`, which comes after 10 minutes of waiting:
+  up to 40 minutes before the run fails. Known from the code (`defs/ingestion.py`,
+  `lakehouse.writer_lock`), not run.
+- **`run_dbt` buffers dbt's output (M10).** It captures stdout and stderr and prints them when
+  dbt exits, so `make full-refresh` shows nothing until it ends. Dagster's dbt asset streams its
+  events and is not affected.
+- **The source is read several times per changed sync (M11).** `validate_source` reads the
+  year's files for its row count, null keys, distinct keys and scope checks, then
+  `compute_changes` reads them again for the change set and the source count, and the `MERGE`
+  reads the temporary `_changes` table. Over NOAA's bucket each read is a download; DuckDB's
+  HTTP cache was not checked. Reading the year once into a temporary table would cost disk or
+  memory instead. Not measured.
+- **The per-year `MERGE` has no predicate on the target's year (M15).** It joins `_changes`
+  with the whole table on the key. Whether DuckDB prunes the other partitions of a 265-year
+  table was not measured: the full history was loaded through the insert path, which runs no
+  `MERGE`.
+- **Withdrawn countries and states keep naming stations.** `stg_ghcn__stations` joins
+  `raw.ghcn_countries` and `raw.ghcn_states` without looking at their `_deleted_at`, so a code
+  NOAA withdraws still supplies its name to the stations that use it. Known from the model, not
+  seen in NOAA's data.
+- **The compaction check models DuckDB 2.0.1's planner, and two cases differ (final review).**
+  `maintenance.partition_files` groups every file of an older spec into one group, and counts a
+  partition's delete files as reachable when the rewrite will choose that partition. The
+  planner may group files of older partitioned specs by their own partition values, and a data
+  file of 384 to 921.6 MiB is not a candidate, so the delete files against it stay while its
+  partition's small files are merged: the check would then start a round that leaves them, every
+  week. Neither happens today: the only older spec so far was unpartitioned, and the largest
+  data file in the main warehouse is 177,920,981 bytes. Known from the planner's source
+  (`rewrite_data_files_planner.cpp`); re-derive both on any DuckDB upgrade.
 - **Compacting a lone data file with delete files.** DuckDB 2.0.1's `iceberg_rewrite_data_files`
   picks files by size only, so a partition with one data file keeps its delete files. Reads stay
   correct (merge-on-read applies them); `needs_compaction` does not count them, so the weekly

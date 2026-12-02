@@ -7,3 +7,4 @@ sources:
       - name: ghcn_stations
       - name: ghcn_countries
       - name: ghcn_states
+      - name: ghcn_elements

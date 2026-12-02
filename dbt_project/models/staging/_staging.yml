@@ -30,3 +30,8 @@ models:
               arguments:
                 min_value: -180
                 max_value: 180
+  - name: stg_ghcn__elements
+    description: "One row per element: unit and scale (multiply the stored value by scale to get unit)."
+    columns:
+      - name: element
+        data_tests: [not_null, unique]

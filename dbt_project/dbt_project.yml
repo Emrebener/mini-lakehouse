@@ -12,8 +12,3 @@ models:
       +schema: staging
     marts:
       +schema: marts
-
-seeds:
-  mini_lakehouse:
-    +catalog_name: lake
-    +schema: staging

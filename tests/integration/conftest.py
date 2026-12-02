@@ -9,8 +9,15 @@ import pytest
 from mini_lakehouse.dbt_runtime import run_dbt
 from mini_lakehouse.lakehouse import CATALOG, connect
 from mini_lakehouse.settings import REPO_ROOT, Settings
+from mini_lakehouse.source import elements_sql
 from mini_lakehouse.sync import sync_table
-from mini_lakehouse.tables import GHCN_COUNTRIES, GHCN_DAILY, GHCN_STATES, GHCN_STATIONS
+from mini_lakehouse.tables import (
+    GHCN_COUNTRIES,
+    GHCN_DAILY,
+    GHCN_ELEMENTS,
+    GHCN_STATES,
+    GHCN_STATIONS,
+)
 from tests.support.ghcn_fixture import make_source
 
 MANAGEMENT_URL = "http://127.0.0.1:8181"
@@ -168,6 +175,7 @@ def load_raw(con, src) -> None:
         (GHCN_STATIONS, src.stations_sql()),
         (GHCN_COUNTRIES, src.countries_sql()),
         (GHCN_STATES, src.states_sql()),
+        (GHCN_ELEMENTS, elements_sql()),
     ):
         sync_table(con, spec, source_sql=sql, scope=None, label=spec.name, max_delete_share=1.0)
 

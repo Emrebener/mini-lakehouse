@@ -2,6 +2,10 @@
 
 from dataclasses import dataclass
 
+from mini_lakehouse.settings import REPO_ROOT
+
+ELEMENTS_CSV = REPO_ROOT / "reference" / "ghcn_elements.csv"
+
 
 def _fixed(col: str, start: int, end: int) -> str:
     """Text of a fixed-width field (1-based, inclusive), trimmed, blank as NULL."""
@@ -65,3 +69,12 @@ class GhcnSource:
             SELECT {_fixed("line", 1, 2)} AS code, {_fixed("line", 4, 50)} AS name
             FROM {self._lines("ghcnd-states.txt")}
         """
+
+
+def elements_sql() -> str:
+    """The element codes, units and scales (from NOAA's readme), read from the committed CSV."""
+    return (
+        "SELECT element, description, unit, scale "
+        f"FROM read_csv('{ELEMENTS_CSV}', header = true, columns = {{'element': 'VARCHAR', "
+        "'description': 'VARCHAR', 'unit': 'VARCHAR', 'scale': 'DOUBLE'})"
+    )

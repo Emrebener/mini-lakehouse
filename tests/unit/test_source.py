@@ -2,7 +2,7 @@ from datetime import date
 
 import duckdb
 
-from mini_lakehouse.source import GhcnSource
+from mini_lakehouse.source import GhcnSource, elements_sql
 from tests.support.ghcn_fixture import make_source
 
 
@@ -62,3 +62,11 @@ def test_countries_and_states(tmp_path):
     src = make_source(tmp_path)
     assert ("AE", "United Arab Emirates") in duckdb.sql(src.countries_sql()).fetchall()
     assert ("NY", "NEW YORK") in duckdb.sql(src.states_sql()).fetchall()
+
+
+def test_elements_sql():
+    result = duckdb.sql(elements_sql())
+    assert result.columns == ["element", "description", "unit", "scale"]
+    rows = result.fetchall()
+    assert len(rows) == 10
+    assert next(r for r in rows if r[0] == "TMAX") == ("TMAX", "Maximum temperature", "degC", 0.1)

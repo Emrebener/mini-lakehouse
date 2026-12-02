@@ -65,6 +65,17 @@ GHCN_STATES = TableSpec(
     key=("code",),
 )
 
+GHCN_ELEMENTS = TableSpec(
+    name="lake.raw.ghcn_elements",
+    columns=(
+        ("element", "VARCHAR"),
+        ("description", "VARCHAR"),
+        ("unit", "VARCHAR"),
+        ("scale", "DOUBLE"),
+    ),
+    key=("element",),
+)
+
 
 def ensure_table(con: duckdb.DuckDBPyConnection, spec: TableSpec) -> None:
     """Create the schema and the table if they do not exist yet."""

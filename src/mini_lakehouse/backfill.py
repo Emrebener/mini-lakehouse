@@ -93,7 +93,15 @@ def main(argv: Sequence[str]) -> int:
         print(INTO_MAIN_REFUSED, file=sys.stderr)
         return 2
     source = GhcnSource(settings.source_root)
-    ranges = plan(source, last_year=datetime.now(UTC).year)
+    last_year = datetime.now(UTC).year
+    ranges = plan(source, last_year=last_year)
+    if not ranges:
+        print(
+            f"{source.root}: no years with files from {FIRST_YEAR} to {last_year}; "
+            "is GHCN_SOURCE_ROOT right?",
+            file=sys.stderr,
+        )
+        return 1
     years = sum(last - first + 1 for first, last in ranges)
     listed = ", ".join(f"{first}...{last}" for first, last in ranges)
     print(f"{source.root}: {years} years with files, in {len(ranges)} ranges: {listed}", flush=True)

@@ -117,3 +117,13 @@ def test_an_empty_warehouse_name_is_refused_too(launches, monkeypatch):
     monkeypatch.setenv("LAKEHOUSE_WAREHOUSE", "")
     assert main([]) == 2
     assert calls == []
+
+
+@pytest.mark.parametrize("args", [[], ["--dry-run"]])
+def test_a_source_without_years_fails(tmp_path, monkeypatch, capsys, args):
+    # A wrong GHCN_SOURCE_ROOT lists nothing; that is an error, not a backfill of nothing.
+    monkeypatch.setenv("GHCN_SOURCE_ROOT", str(tmp_path / "empty"))
+    monkeypatch.setenv("LAKEHOUSE_WAREHOUSE", "lakehouse_full")
+    monkeypatch.setattr(backfill, "launch", lambda first, last: pytest.fail("launched"))
+    assert main(args) == 1
+    assert "no years with files" in capsys.readouterr().err

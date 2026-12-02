@@ -113,4 +113,7 @@ updates and deletes between two dates.
   correct (merge-on-read applies them); `needs_compaction` does not count them, so the weekly
   job does not run for nothing. Run on 2026-12-02 in a throwaway warehouse; the extension's
   source gained `delete_file_threshold` and `delete_ratio_threshold` on 2026-11-26, after the
-  build that DuckDB 2.0.1 installs (2026-11-18), which rejects both.
+  build that DuckDB 2.0.1 installs (2026-11-18), which rejects both. This does not cover files
+  written before a table was partitioned (a dbt first build): the rewrite groups all of those
+  together and would pick them by size only, so `make compact` rewrites such a table once, every
+  file, into its current partition spec.

@@ -107,8 +107,10 @@ Success criterion 3. Run right after, 05:16:31 to 05:20:08.
   /data`). Before the load the bucket held 33,658,876 bytes that integration tests left behind
   and 1,165,213,657 bytes from the dropped first attempt (filer `fs.du`).
 - `fct_daily_weather` and `stg_ghcn__observations` are one Parquet file each: dbt's first build
-  writes a table in one statement. `fct_daily_weather`'s file has 26 row groups of about 1.33
-  million rows.
+  writes a table in one statement. That file is unpartitioned, in partition spec 0: the
+  post-hook partitions the table by year only after the first build, which makes spec 1 the
+  default. `fct_daily_weather`'s file has 26 row groups of about 1.33 million rows. (The first
+  `make compact` after the fix below rewrote both tables into spec 1.)
 
 ### Compared with the spike (design spec, section 6.8)
 
@@ -227,9 +229,16 @@ source rows, no duplicate live key) passed for every year.
 
 ### The load
 
-Into a second warehouse, `lakehouse_full` (see [What stays loaded](#what-stays-loaded)), with the
-Makefile's `backfill` command line and that warehouse. `LAKEHOUSE_WAREHOUSE=lakehouse_full make
-backfill-all` launches the same two ranges.
+Into a second warehouse, `lakehouse_full` (see [What stays loaded](#what-stays-loaded)). It was
+created through Lakekeeper's management API with the integration tests' own helper,
+`create_warehouse("lakehouse_full")` in `tests/integration/conftest.py`: the same request body
+as `scripts/lakekeeper_setup.sh`, with the key prefix `lakehouse_full`.
+
+The two ranges were launched by hand, not with `make backfill`: the Makefile sets
+`DAGSTER_HOME` to `.dagster_home`, so the main Dagster instance would have recorded the full
+history's year partitions as materialized although the main warehouse does not hold them. The
+commands were the `make backfill` recipe with another warehouse and another Dagster instance,
+each run under `/usr/bin/time -v`:
 
 ```
 LAKEHOUSE_WAREHOUSE=lakehouse_full DAGSTER_HOME=$PWD/.tmp/dagster_home_full \
@@ -238,7 +247,9 @@ LAKEHOUSE_WAREHOUSE=lakehouse_full DAGSTER_HOME=$PWD/.tmp/dagster_home_full \
   uv run dg launch --assets raw/ghcn_daily --partition-range "1763...2026"    # 48 min 7 s
 ```
 
-The second command ran from 05:24:03 to 06:12:11 UTC; the step took 47 min 46 s.
+`.tmp/dagster_home_full` held a copy of `.dagster_home/dagster.yaml`. The second command ran from
+05:24:03 to 06:12:11 UTC; the step took 47 min 46 s. `make backfill-all` launches the same two
+ranges, but into whatever `LAKEHOUSE_WAREHOUSE` names and always with the main Dagster instance.
 
 | | |
 |---|---|
@@ -281,8 +292,9 @@ The full history stays in the second warehouse, `lakehouse_full`. The main wareh
   the slow path. The design promises the models for 2024 onward only, and building them over the
   full history is on the postponed list.
 - On this machine the default build already needs about 3 GiB for DuckDB next to 2 GiB for
-  SeaweedFS, with about 1 GiB left. The test that set the memory floor, `unique` on
-  `fct_daily_weather`, grows with the rows.
+  SeaweedFS, with about 1 GiB left (measured). The test that set the memory floor, `unique` on
+  `fct_daily_weather`, groups every row's key, so its need should grow with the rows. That is
+  reasoning, not a measurement: no build ran over more than the default years.
 - No dbt build ran over the full RAW, so its limit is not measured.
 
 `lakehouse_full` has its own folder in the bucket (`lakehouse_full/`), 10.0 GB.
@@ -353,13 +365,53 @@ No combination rewrites only the files that have deletes.
   ```
 
   The snapshot counts stayed 36, 1, 1 and 1. `raw.ghcn_daily` has 32 delete files and none a
-  rewrite can reach.
+  rewrite can reach. This version missed one case, described next.
 - A sync that changes rows writes the new versions as a new data file in the same partition, so
   a partition with deletes from the sync should hold two or more candidates and stay reachable.
   That follows from merge-on-read and the size band (a year's file is about 120 MB, under the
   384 MiB bound), not from a run on real data.
 - On `lakehouse_full`, the check finds nothing to do: 265 data files, one per partition, and no
   delete files.
+
+### Files from before a table was partitioned
+
+`stg_ghcn__observations` and `fct_daily_weather` each held one data file in partition spec 0,
+unpartitioned, written by dbt's first build, while their default spec is 1 (by year). The rewrite
+puts the files of every older spec into one group and picks them by size only. Staging's file
+(347,927,320 bytes) would be the group's one candidate, and a group needs two. The fact's file
+(491,639,730 bytes) lies inside the band. So every later merge or tombstone delete against those
+files would add a delete file no compaction reaches, while the check said "no compaction needed".
+A review found this from the catalog and the planner's source. It had not happened yet: both
+tables had no delete files.
+
+Now a table with data files outside its default spec needs compaction, and `make compact`
+rewrites that table once, every file, into the default spec (`rewrite_all => true,
+output_spec_id => <the default spec id>`). After that, merge deletes land in year partitions next
+to the new data files, where the normal rule reaches them.
+
+Run once on the main warehouse at 06:48:26, in 56.75 s:
+
+```
+lake.raw.ghcn_daily: no compaction needed
+lake.staging.stg_ghcn__observations: data files 1 -> 3, delete files 0 -> 0, 347927320 bytes rewritten, every file into the default partition spec
+lake.marts.fct_daily_weather: data files 1 -> 3, delete files 0 -> 0, 491639730 bytes rewritten, every file into the default partition spec
+lake.marts.fct_station_month: no compaction needed
+```
+
+| Table | Before: data files (spec), bytes; delete files; snapshots | After |
+|---|---|---|
+| raw.ghcn_daily | 35 (spec 0, the default), 347,430,299; 32; 36 | unchanged |
+| staging.stg_ghcn__observations | 1 (spec 0), 347,927,320; 0; 1 | 3 (spec 1, one per year), 353,534,107; 0; 2 |
+| marts.fct_daily_weather | 1 (spec 0), 491,639,730; 0; 1 | 3 (spec 1, one per year), 493,448,433; 0; 2 |
+| marts.fct_station_month | 1 (spec 0, the default), 26,255,705; 0; 1 | unchanged |
+
+- The rows did not change: the row count and the sum of a hash of every whole row were the same
+  before and after (104,208,592 and 34,766,636 rows).
+- The largest process reached 2.65 GiB (`time -v`); SeaweedFS's highest sample was 2.25 GiB.
+- The volume grew by 847,142,452 bytes, from 12,481,659,304 to 13,328,801,756: the replaced
+  files stay in the store.
+- A second `make compact` reported "no compaction needed" for all four tables (0.69 s). A
+  `dbt build` afterwards passed 32 of 32 nodes and wrote no snapshot.
 
 ## Not measured
 

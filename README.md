@@ -319,6 +319,7 @@ Other limitations:
 | `make backfill-all` | Syncs every year NOAA publishes, one run per range of consecutive years. `ARGS=--dry-run` prints the plan. |
 | `make full-refresh` | Rebuilds every dbt model from scratch, for example after a large backfill: a first build is a plain insert, and merging is slow per row. dbt builds each model into a new table, swaps it in by renaming, and drops the old table: the model's snapshot history starts again, and the old files stay in the store. Run so far only on the test fixture, not on the default years ([measurements](docs/measurements.md#dbt-build---full-refresh-on-the-test-fixture)). |
 | `make compact` | Compacts the tables that have a partition past a threshold (see [Known limitations](#known-limitations)) and prints why. `ARGS=--all` compacts every maintained table. |
+| `uv run python -m mini_lakehouse.dbt_runtime <dbt args>` | Runs dbt, e.g. `build --select stg_ghcn__stations`: with DuckDB 2.0.1, in UTC, under the writer lock. Plain `dbt` stops at parse with a message saying to use this. |
 | `make dev` | The Dagster UI, with the run history in `.dagster_home` |
 | `make lint` | `ruff check` and `ruff format --check` |
 | `make test` | Unit tests, offline |

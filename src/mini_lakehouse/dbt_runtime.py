@@ -22,6 +22,9 @@ from mini_lakehouse.settings import REPO_ROOT, Settings
 DRIVER_DIR = REPO_ROOT / ".drivers"
 MANIFEST_DIR = DRIVER_DIR / "manifests"
 DBT_PROJECT_DIR = REPO_ROOT / "dbt_project"
+# Set only by dbt_env. dbt_project/catalogs.yml refuses to load without it, so plain `dbt` stops
+# at parse instead of running its own DuckDB 1.5.4 against the main warehouse.
+DBT_ENV_MARKER = "MINI_LAKEHOUSE_DBT_ENV"
 
 
 class DriverMismatch(RuntimeError):
@@ -76,6 +79,7 @@ def dbt_env(settings: Settings) -> dict[str, str]:
         "ADBC_DRIVER_PATH": str(MANIFEST_DIR),
         "DBT_SEND_ANONYMOUS_USAGE_STATS": "false",
         "DBT_DISABLE_VERSION_CHECK": "true",
+        DBT_ENV_MARKER: "1",
         "LAKEHOUSE_CATALOG_URI": settings.catalog_uri,
         "LAKEHOUSE_WAREHOUSE": settings.warehouse,
         "LAKEHOUSE_MEMORY_LIMIT": settings.memory_limit,

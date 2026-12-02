@@ -753,6 +753,11 @@ out. Numbers come from [docs/measurements.md](../../measurements.md).
 - **R22** (54b29c0): the difference marts compare their result with the mart's live rows only
   (`where not _is_deleted`). The merge and the tombstone delete are two commits, and a run that
   dies between them must not make the next run delete a live row.
+- **F2** (final review): plain `dbt` stops at parse. `dbt_env` sets `MINI_LAKEHOUSE_DBT_ENV=1`,
+  and `catalogs.yml` raises a compiler error naming `uv run python -m mini_lakehouse.dbt_runtime`
+  without it; its warehouse and endpoint have no defaults. Before, `uv run dbt build` in
+  `dbt_project/` reached the main warehouse with dbt's own DuckDB 1.5.4, the host's zone and no
+  writer lock, and one merge would have left STAGING and MARTS unreadable (section 6.5).
 - **R28** (e5815e9): `LAKEHOUSE_THREADS` defaults to 4, not the plan's 6, and is passed to dbt's
   DuckDB, which otherwise took one thread per core (16). At 3GB, 6 threads ran
   `fct_daily_weather`'s `unique` test out of memory in 3 of 4 runs; 4 threads passed 4 of 4.

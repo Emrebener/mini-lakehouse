@@ -1,10 +1,19 @@
+# dbt runs only through mini_lakehouse.dbt_runtime (run_dbt, or dbt_environment under Dagster).
+# Its dbt_env sets the DuckDB 2.0.1 driver manifest, TZ=UTC, the warehouse and the marker
+# MINI_LAKEHOUSE_DBT_ENV. Plain `dbt` would load its own DuckDB 1.5.4 (spec 6.5) without the
+# writer lock, so without the marker the project stops here, at parse, before any catalog is
+# touched. The endpoint is checked first because dbt renders the keys in order.
 catalogs:
   - name: lake
     type: iceberg_rest
     table_format: iceberg
     config:
       duckdb:
-        endpoint: "{{ env_var('LAKEHOUSE_CATALOG_URI', 'http://localhost:8181/catalog') }}"
-        warehouse: "{{ env_var('LAKEHOUSE_WAREHOUSE', 'lakehouse') }}"
+        endpoint: >-
+          {{ env_var('LAKEHOUSE_CATALOG_URI') if env_var('MINI_LAKEHOUSE_DBT_ENV', '') == '1'
+          else exceptions.raise_compiler_error(
+            'Run dbt as `uv run python -m mini_lakehouse.dbt_runtime <dbt args>`, not plain dbt:'
+            ~ ' plain dbt uses its own DuckDB 1.5.4, the host time zone and no writer lock.') }}
+        warehouse: "{{ env_var('LAKEHOUSE_WAREHOUSE') }}"
         authorization_type: NONE
         access_delegation_mode: VENDED_CREDENTIALS

@@ -67,7 +67,9 @@ tables that 1.5.4 updates or deletes rows in cannot be read by DuckDB 2.0.1.
 - **Never run plain `dbt`.** Use `uv run python -m mini_lakehouse.dbt_runtime <dbt args>`
   (`run_dbt`): it checks the driver, takes the writer lock and applies `dbt_env`. Without
   `dbt_env`, dbt loads its own DuckDB and stores timestamps in the host's zone, which moves every
-  watermark (spec section 17, R20).
+  watermark (spec section 17, R20). So `dbt_env` sets `MINI_LAKEHOUSE_DBT_ENV=1`, and
+  `catalogs.yml` raises a compiler error without it: plain `dbt parse` fails before it reaches
+  the catalog. `catalogs.yml` has no default warehouse or endpoint.
 - Under Dagster, `dbt_project.dbt_environment` applies `dbt_env` to `os.environ` around each
   `DbtCliResource.cli` call, because `.cli` has no `env` parameter. `DBT_EXECUTABLE` is the venv's
   `dbt`.

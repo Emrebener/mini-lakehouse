@@ -1,0 +1,65 @@
+models:
+  - name: dim_station
+    description: "One row per live station, with country and state names."
+    columns:
+      - name: station_id
+        data_tests: [not_null, unique]
+  - name: dim_element
+    description: "One row per live element: unit and scale (multiply the stored value by scale to get unit)."
+    columns:
+      - name: element
+        data_tests: [not_null, unique]
+  - name: fct_daily_weather
+    description: "One row per station and day with at least one valid TMAX, TMIN, PRCP, SNOW or SNWD observation, in natural units."
+    columns:
+      - name: daily_weather_id
+        description: "station_id || '|' || obs_date"
+        data_tests: [not_null, unique]
+      - name: station_id
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_station')
+                field: station_id
+      - name: tmax_c
+        data_tests:
+          - is_between:
+              arguments:
+                min_value: -90
+                max_value: 60
+      - name: tmin_c
+        data_tests:
+          - is_between:
+              arguments:
+                min_value: -90
+                max_value: 60
+      - name: prcp_mm
+        data_tests:
+          - is_between:
+              arguments:
+                min_value: 0
+                max_value: 2000
+      - name: snow_mm
+        data_tests:
+          - is_between:
+              arguments:
+                min_value: 0
+                max_value: 20000
+      - name: snwd_mm
+        data_tests:
+          - is_between:
+              arguments:
+                min_value: 0
+                max_value: 20000
+  - name: fct_station_month
+    description: "One row per station and month, built from fct_daily_weather only."
+    columns:
+      - name: station_month_id
+        description: "station_id || '|' || month_start"
+        data_tests: [not_null, unique]
+      - name: station_id
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_station')
+                field: station_id

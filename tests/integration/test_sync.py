@@ -34,10 +34,28 @@ def test_unchanged_source_writes_nothing(con, src):  # success criterion 3
 
 def test_changed_source_writes_only_the_differences(con, src, tmp_path):
     sync_year(con, src, 2024)
-    sync_year(con, src, 2025)
+    first = sync_year(con, src, 2025)
+    loaded_before = con.execute(
+        f"SELECT _loaded_at FROM {T} WHERE element = 'TMAX' AND year(obs_date) = 2025"
+    ).fetchone()
+    snapshots_before = con.execute(f"SELECT count(*) FROM iceberg_snapshots({T})").fetchone()[0]
     write_year(tmp_path, 2025, CHANGED_2025)
     stamp = datetime(2030, 1, 1, tzinfo=UTC)
     r = sync_year(con, src, 2025, now=stamp)
+    assert con.execute(f"SELECT count(*) FROM iceberg_snapshots({T})").fetchone() == (
+        snapshots_before + 1,
+    )
+    assert r.snapshot_id != first.snapshot_id
+    assert (
+        con.execute(
+            f"SELECT _loaded_at FROM {T} WHERE element = 'TMAX' AND year(obs_date) = 2025"
+        ).fetchone()
+        == loaded_before
+    )
+    assert con.execute(f"SELECT count(*) FROM {T} WHERE _deleted_at = ?", [stamp]).fetchone() == (
+        2,
+    )
+    assert con.execute(f"SELECT count(*) FROM {T} WHERE _deleted_at IS NOT NULL").fetchone() == (2,)
     assert (r.inserted, r.updated, r.deleted, r.live_rows) == (1, 1, 2, 3)
     touched = con.execute(
         f"SELECT station_id, element, data_value, _deleted_at IS NOT NULL FROM {T} "
@@ -96,3 +114,21 @@ def test_reference_tables(con, src):
     r = stations()
     assert (r.inserted, r.live_rows) == (5, 5)
     assert stations().snapshot_id is None
+
+
+def test_sync_still_works_after_a_column_is_added(con, src, tmp_path):
+    sync_year(con, src, 2025)
+    con.execute(f"ALTER TABLE {T} ADD COLUMN note VARCHAR")
+    write_year(tmp_path, 2025, CHANGED_2025)
+    r = sync_year(con, src, 2025)
+    assert (r.inserted, r.updated, r.deleted, r.live_rows) == (1, 1, 2, 3)
+    assert con.execute(f"SELECT note FROM {T} WHERE element = 'TMIN'").fetchone() == (None,)
+
+
+def test_bad_first_source_creates_nothing(con, src):
+    with pytest.raises(SourceError):
+        sync_year(con, src, 2031)
+    tables = con.execute(
+        "SELECT count(*) FROM information_schema.tables WHERE table_catalog = 'lake'"
+    ).fetchone()
+    assert tables == (0,)

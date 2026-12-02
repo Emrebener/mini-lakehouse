@@ -43,10 +43,11 @@ def sync_table(
     now: datetime | None = None,
 ) -> SyncResult:
     """Make the scope of `spec` match `source_sql`, touching only the rows that differ."""
-    ensure_table(con, spec)
+    # Validate first: a bad source must not even create the table.
     source_rows = validate_source(
         con, source_sql=source_sql, key=spec.key, scope=scope, label=label
     )
+    ensure_table(con, spec)
     ts = _literal(now or datetime.now(UTC))
     columns = [name for name, _ in spec.columns]
     where = f"WHERE ({scope})" if scope else ""
@@ -91,7 +92,9 @@ def sync_table(
         WHEN MATCHED AND s._action = 'delete'
             THEN UPDATE SET _deleted_at = {ts}, _updated_at = {ts}
         WHEN MATCHED THEN {update}_deleted_at = NULL, _updated_at = {ts}
-        WHEN NOT MATCHED THEN INSERT VALUES ({values}, {ts}, {ts}, NULL)
+        WHEN NOT MATCHED THEN
+            INSERT ({_cols(columns)}, _loaded_at, _updated_at, _deleted_at)
+            VALUES ({values}, {ts}, {ts}, NULL)
     """)
     live_rows = con.execute(
         f"SELECT count(*) FROM {spec.name} {where}{' AND' if where else 'WHERE'} "

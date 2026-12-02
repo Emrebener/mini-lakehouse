@@ -55,3 +55,9 @@ def test_rows_can_be_updated_and_deleted(con, src):
     con.execute(f"UPDATE {T} SET m_flag = 'Z' WHERE element = 'SNOW'")
     con.execute(f"DELETE FROM {T} WHERE element = 'TAVG'")
     assert con.execute(f"SELECT count(*), count(m_flag) FROM {T}").fetchone() == (3, 1)
+
+
+def test_daily_table_is_partitioned_by_year_of_obs_date(con, src):
+    sync_year(con, src, 2025)
+    specs = con.execute(f"SELECT * FROM iceberg_partition_specs({T})").fetchall()
+    assert [(row[4], row[6]) for row in specs] == [("year", "obs_date")]

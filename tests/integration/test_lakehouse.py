@@ -48,7 +48,7 @@ def test_credentials_are_scoped_to_one_table(con):
         con.execute(f"CREATE TABLE lake.t3.{name} AS SELECT 1 AS x")
     probe, file_a, file_b = vended_probe(con, "lake.t3.scope_a", "lake.t3.scope_b")
     assert probe.execute(f"SELECT count(*) FROM read_parquet('{file_a}')").fetchone() == (1,)
-    with pytest.raises(duckdb.Error):
+    with pytest.raises(duckdb.Error, match="403|AccessDenied|Forbidden"):
         probe.execute(f"SELECT count(*) FROM read_parquet('{file_b}')").fetchone()
     with pytest.raises(duckdb.Error):
         probe.execute(f"COPY (SELECT 1) TO '{file_b.rsplit('/', 1)[0]}/x.parquet' (FORMAT parquet)")
@@ -59,3 +59,11 @@ def test_unreachable_catalog_names_the_uri(test_settings):
     with pytest.raises(LakehouseUnavailable) as err:
         connect(broken)
     assert "http://127.0.0.1:1/catalog" in str(err.value) and "make up" in str(err.value)
+
+
+def test_unknown_warehouse_is_not_reported_as_services_down(test_settings):
+    wrong = dataclasses.replace(test_settings, warehouse="no_such_warehouse")
+    with pytest.raises(duckdb.Error) as err:
+        connect(wrong)
+    assert not isinstance(err.value, LakehouseUnavailable)
+    assert "make up" not in str(err.value)

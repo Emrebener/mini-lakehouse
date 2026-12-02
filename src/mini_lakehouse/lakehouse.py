@@ -31,6 +31,10 @@ def connect(settings: Settings) -> duckdb.DuckDBPyConnection:
         )
     except duckdb.Error as exc:
         con.close()
+        # Only "nothing is listening" means the services are down; other failures
+        # (unknown warehouse, auth) propagate unchanged.
+        if not (isinstance(exc, duckdb.IOException) and "Could not connect" in str(exc)):
+            raise
         raise LakehouseUnavailable(
             f"Cannot attach warehouse '{settings.warehouse}' at {settings.catalog_uri}. "
             f"Are the services running? Try `make up`. ({exc})"

@@ -1,14 +1,28 @@
+import dataclasses
+
 import pytest
 
 from mini_lakehouse import maintenance
 from mini_lakehouse.lakehouse import latest_snapshot_id
-from mini_lakehouse.maintenance import compact, compact_all, needs_compaction
+from mini_lakehouse.maintenance import (
+    Thresholds,
+    compact,
+    compact_all,
+    needs_compaction,
+    partition_files,
+)
+from mini_lakehouse.settings import Settings
 from tests.support.ghcn_fixture import BASE, CHANGED_2025, write_year
 
 from .conftest import sync_year
 
 pytestmark = pytest.mark.integration
 T = "lake.raw.ghcn_daily"
+DEFAULTS = Thresholds.from_settings(Settings.from_env())  # 10% deleted, 100 files, 100 small
+
+
+def limits(**overrides) -> Thresholds:
+    return dataclasses.replace(DEFAULTS, **overrides)
 
 
 def test_compaction_keeps_the_rows_and_removes_delete_files(lake, src, tmp_path):
@@ -18,7 +32,7 @@ def test_compaction_keeps_the_rows_and_removes_delete_files(lake, src, tmp_path)
         write_year(tmp_path, 2025, rows)
         sync_year(con, src, 2025)
     before = con.execute(f"SELECT * FROM {T} ORDER BY ALL").fetchall()
-    assert needs_compaction(con, T, max_delete_files=1)
+    assert needs_compaction(con, T, limits(delete_files=3))  # three merges, three delete files
     result = compact(con, T, force=True)
     assert result.delete_files_before >= 1 and result.data_files_after >= 1
     assert result.delete_files_after == 0
@@ -44,12 +58,13 @@ def test_single_file_partitions_cannot_be_merged_so_they_do_not_trigger(lake):
         con.execute(f"INSERT INTO lake.maint.by_year VALUES ('{year}-01-01', 1)")
     table = "lake.maint.by_year"
     # 25 small files, one per partition: a rewrite has nothing to merge.
-    assert not needs_compaction(con, table, max_small_files=20)
+    assert not needs_compaction(con, table, limits(small_files=0))
 
     for year in range(2000, 2011):
         con.execute(f"INSERT INTO {table} VALUES ('{year}-02-01', 2)")
-    # 11 partitions now hold two small files each: 22 mergeable files.
-    assert needs_compaction(con, table, max_small_files=20)
+    # 11 partitions now hold two small files each, which a rewrite can merge.
+    assert not needs_compaction(con, table, limits(small_files=2))
+    assert needs_compaction(con, table, limits(small_files=1))
 
 
 def test_an_unpartitioned_table_counts_as_one_partition(lake):
@@ -59,12 +74,12 @@ def test_an_unpartitioned_table_counts_as_one_partition(lake):
     table = "lake.maint.flat"
     con.execute(f"CREATE TABLE {table} (v INT)")
     con.execute(f"INSERT INTO {table} VALUES (1)")
-    assert not needs_compaction(con, table, max_small_files=0)  # one file: nothing to merge
+    assert not needs_compaction(con, table, limits(small_files=0))  # one file: nothing to merge
 
     for v in range(2, 23):
         con.execute(f"INSERT INTO {table} VALUES ({v})")
     # 22 small files in the table's single partition, all mergeable.
-    assert needs_compaction(con, table, max_small_files=20)
+    assert needs_compaction(con, table, limits(small_files=20))
     result = compact(con, table, force=True)
     assert result.data_files_before == 22 and result.data_files_after == 1
     assert con.execute(f"SELECT count(*), sum(v) FROM {table}").fetchone() == (22, 253)
@@ -87,15 +102,15 @@ def by_year_table(con, files_per_partition: int) -> str:
         f"SELECT count(*) FILTER (WHERE content = 0), count(*) FILTER (WHERE content <> 0) "
         f"FROM iceberg_files({table})"
     ).fetchone()
-    assert counts == (6 * files_per_partition, 6)  # more delete files than the threshold (5)
+    assert counts == (6 * files_per_partition, 6)
     return table
 
 
-def run_job(con, monkeypatch, table: str) -> list[str]:
+def run_job(con, monkeypatch, table: str, thresholds: Thresholds = DEFAULTS) -> list[str]:
     """What the weekly job does for `table`: its log lines."""
     monkeypatch.setattr(maintenance, "MAINTAINED", (table,))
     lines: list[str] = []
-    compact_all(con, log=lines.append)
+    compact_all(con, thresholds, log=lines.append)
     return lines
 
 
@@ -105,8 +120,10 @@ def test_single_file_partitions_keep_their_delete_files_and_report_no_work(lake,
     con = lake
     table = by_year_table(con, files_per_partition=1)
     snapshot = latest_snapshot_id(con, table)
+    # Each partition has 1 of its 10 rows deleted, and one delete file: both thresholds crossed.
+    every_delete = limits(delete_share=0.1, delete_files=1)
     for _ in range(2):
-        assert run_job(con, monkeypatch, table) == [f"{table}: no compaction needed"]
+        assert run_job(con, monkeypatch, table, every_delete) == [f"{table}: no compaction needed"]
     assert latest_snapshot_id(con, table) == snapshot
 
 
@@ -114,11 +131,13 @@ def test_compaction_reports_the_delete_files_left_after_the_rewrite(lake, monkey
     con = lake
     table = by_year_table(con, files_per_partition=2)
     rows = con.execute(f"SELECT count(*) FROM {table}").fetchone()
-    [line] = run_job(con, monkeypatch, table)
+    one_file = limits(delete_files=1)
+    [line] = run_job(con, monkeypatch, table, one_file)
     assert line.startswith(f"{table}: data files 12 -> 6, delete files 6 -> 0, ")
+    assert line.endswith("(6 partitions with at least 1 delete files)"), line
     assert con.execute(f"SELECT count(*) FROM {table}").fetchone() == rows
     snapshot = latest_snapshot_id(con, table)
-    assert run_job(con, monkeypatch, table) == [f"{table}: no compaction needed"]
+    assert run_job(con, monkeypatch, table, one_file) == [f"{table}: no compaction needed"]
     assert latest_snapshot_id(con, table) == snapshot
 
 
@@ -151,3 +170,65 @@ def test_files_from_before_partitioning_are_rewritten_once_into_the_default_spec
     snapshot = latest_snapshot_id(con, table)
     assert run_job(con, monkeypatch, table) == [f"{table}: no compaction needed"]
     assert latest_snapshot_id(con, table) == snapshot
+
+
+def two_year_table(con) -> str:
+    """lake.maint.years: 2000 and 2001, each 1,000 rows in one file (v 0 to 999) and 10 in a
+    second (v 0 to 9), so a rewrite will choose both partitions. A DELETE writes one delete file
+    per data file it removes rows from, so the tests below delete only rows with v >= 10."""
+    table = "lake.maint.years"
+    con.execute("CREATE SCHEMA lake.maint")
+    con.execute(f"CREATE TABLE {table} (d DATE, v INT)")
+    con.execute(f"ALTER TABLE {table} SET PARTITIONED BY (year(d))")
+    for rows in (1000, 10):
+        con.execute(
+            f"INSERT INTO {table} SELECT make_date(2000 + y::INT, 1, 1), i::INT "
+            f"FROM range(2) a(y), range({rows}) b(i)"
+        )
+    return table
+
+
+def test_a_few_delete_files_with_a_tiny_deleted_share_need_no_compaction(lake):
+    # What a daily refresh leaves: a few rows changed per day, one delete file per day.
+    con = lake
+    table = two_year_table(con)
+    for v in (11, 12, 13):
+        con.execute(f"DELETE FROM {table} WHERE v = {v}")
+    files = con.execute(
+        f"SELECT content, count(*), sum(record_count) FROM iceberg_files({table}) "
+        "WHERE content <> 0 GROUP BY content"
+    ).fetchall()
+    assert files == [(1, 6, 6)]  # position deletes: 3 files and 3 rows in each partition
+    parts = partition_files(con, table)
+    assert sorted((p.data_rows, p.delete_files, p.deleted_rows, p.reachable) for p in parts) == [
+        (1010, 3, 3, True),
+        (1010, 3, 3, True),
+    ]
+    snapshot = latest_snapshot_id(con, table)
+    assert not needs_compaction(con, table, DEFAULTS)
+    assert compact(con, table, DEFAULTS) is None
+    assert latest_snapshot_id(con, table) == snapshot
+
+
+def test_a_partition_past_the_deleted_share_is_compacted(lake):
+    con = lake
+    table = two_year_table(con)
+    con.execute(f"DELETE FROM {table} WHERE year(d) = 2001 AND v BETWEEN 10 AND 109")  # 9.9%
+    assert not needs_compaction(con, table, DEFAULTS)
+    con.execute(f"DELETE FROM {table} WHERE year(d) = 2001 AND v = 110")  # 101 of 1,010: 10%
+    result = compact(con, table, DEFAULTS)
+    assert result.reasons == ("1 partition with at least 10% of its rows deleted",)
+    assert (result.delete_files_before, result.delete_files_after) == (2, 0)
+    assert con.execute(f"SELECT count(*) FROM {table}").fetchone() == (2020 - 101,)
+
+
+def test_a_partition_past_the_delete_file_count_is_compacted(lake):
+    con = lake
+    table = two_year_table(con)
+    for v in (11, 12, 13):
+        con.execute(f"DELETE FROM {table} WHERE year(d) = 2000 AND v = {v}")
+    assert not needs_compaction(con, table, limits(delete_files=4))
+    result = compact(con, table, limits(delete_files=3))
+    assert result.reasons == ("1 partition with at least 3 delete files",)
+    assert (result.delete_files_before, result.delete_files_after) == (3, 0)
+    assert con.execute(f"SELECT count(*) FROM {table}").fetchone() == (2020 - 3,)

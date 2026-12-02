@@ -573,7 +573,8 @@ and skips Dagster's run queue:
   `iceberg_rewrite_data_files` when the table has more small files or delete files than a
   threshold, and records what it rewrote. (As built, it counts only the files a rewrite can
   reach, and rewrites a table once when it holds files of an older partition spec: R27, R30 to
-  R32 in section 17.)
+  R32 in section 17. Since the final review, the thresholds are per partition and measure what
+  deletes cost: section 17, F1.)
 - **Why a threshold:** every compaction leaves the replaced files behind, and nothing frees them
   (section 6.8). Compaction is kept rare on purpose.
 - **Not in the first version:** snapshot expiry and orphan-file cleanup. The README states that
@@ -783,6 +784,14 @@ out. Numbers come from [docs/measurements.md](../../measurements.md).
   written before its post-hook partitions the table) is rewritten once, every file, into the
   default spec; otherwise its merge deletes could never be compacted. On the default years this
   added 847,142,452 bytes, and the replaced files stay.
+- **F1** (final review): the thresholds are judged per partition, by what deletes cost: a
+  partition needs compaction when its position-delete rows reach 10% of its data rows, it holds
+  100 delete files, or it holds more than 100 small files to merge
+  (`LAKEHOUSE_COMPACT_DELETE_SHARE`, `_DELETE_FILES`, `_SMALL_FILES`). The table-wide rule (more
+  than 5 delete files or 20 small files) would have rewritten the two years the daily refresh
+  changes, 786,607,728 bytes in the four tables, about every week. The review's ruling kept 20
+  small files; at one small file per changed partition per day that alone would start a round
+  every one to three weeks, so the default is 100, in line with the delete-file count.
 
 **Facts that turned out different**
 

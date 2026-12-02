@@ -222,7 +222,7 @@ data on 2026-12-02, on a busy desktop machine.
 | **RAW partitioned by year.** | NOAA publishes by year, and a sync covers one year in one commit. | 2024, 2025 and 2026 loaded in 28, 26 and 21 s. The full history is 265 year partitions. | measurements; `test_table_format.py::test_daily_table_is_partitioned_by_year_of_obs_date` |
 | **DuckDB at a 3GB memory limit and 4 threads,** in Python and in dbt. | Each thread holds memory that cannot spill to disk. | dbt's `unique` test on `fct_daily_weather` (34.8M keys) at 3GB: 6 threads ran out of memory in 3 of 4 runs, 4 threads passed 4 of 4. | measurements; `test_dbt_runtime.py::test_dbt_uses_the_configured_threads_and_memory_limit` |
 | **One writer at a time.** | The dbt models read RAW past a timestamp watermark. Overlapping writers could commit an older stamp after a newer one was read, and those rows would be skipped. | Reasoning, not measured. Every writing path takes a lock file on the host, and Dagster runs one run at a time. | spec 8.6; `tests/unit/test_writer_lock.py`, `test_definitions.py::test_instance_allows_one_run_at_a_time` |
-| **Compact only past a threshold.** | Every rewrite leaves the replaced files behind. | The one-time rewrite of two tables into year partitions added 847,142,452 bytes. | measurements; `tests/integration/test_maintenance.py` |
+| **Compact a partition only when its deletes or small files cost reads:** 10% of its rows deleted, 100 delete files, or more than 100 small files to merge. | Every rewrite leaves the replaced files behind, and DuckDB's rewrite cannot be limited to the partition that needs it. | The one-time rewrite of two tables into year partitions added 847,142,452 bytes. A round over the two years the daily refresh changes would copy 786,607,728 bytes (computed from file sizes, see [Known limitations](#known-limitations)). | measurements; `tests/unit/test_maintenance.py`, `tests/integration/test_maintenance.py` |
 | **The full history in its own warehouse.** | dbt reads all of RAW. In the main warehouse, the next build would merge 31 times the default rows, the slow path, and STAGING and MARTS are promised for the default years only. | 3,260,473,317 rows, 10.0 GB, loaded in 48 min, in two runs launched by hand over the two ranges that `make backfill-all` plans. The command itself ran end to end only on test data. | measurements; `tests/integration/test_backfill.py` |
 
 Smaller decisions, each with a test:
@@ -245,6 +245,28 @@ Smaller decisions, each with a test:
 **Storage only grows.** Nothing in this stack has been seen to delete a file.
 
 - **Compaction** leaves the files it replaces. The one-time rewrite added 847,142,452 bytes.
+  What starts a round, and what one costs:
+  - **What starts one:** a partition whose position-delete rows reach 10% of its data rows, or
+    that holds 100 delete files, or more than 100 small data files (under 16 MiB) to merge
+    (`LAKEHOUSE_COMPACT_DELETE_SHARE`, `LAKEHOUSE_COMPACT_DELETE_FILES`,
+    `LAKEHOUSE_COMPACT_SMALL_FILES`). Files of an older partition spec start one too, once
+    (R32). Only partitions that the rewrite will choose count.
+  - **What it rewrites:** DuckDB 2.0.1's rewrite takes no partition filter. It rewrites every
+    partition of the table that holds two data files under 384 MiB (or one over 921.6 MiB), not
+    only the one that crossed a threshold.
+  - **What one costs** (reasoning, computed from the main warehouse's file sizes on 2026-12-02,
+    not a run): the daily refresh changes 2025 and 2026. Those two partitions hold 220,575,219
+    bytes in `raw.ghcn_daily`, 224,249,352 in `stg_ghcn__observations` and 315,527,452 in
+    `fct_daily_weather`, and `fct_station_month` is 26,255,705 bytes in one partition. A round
+    over all four tables copies 786,607,728 bytes.
+  - **How often** (reasoning): each day that changes a partition adds one small data file to
+    it, and one delete file for each data file whose rows it changes. A day's corrections are a
+    tiny share of a year's rows (3 of 36,355,786 in the measured day). So the three large tables
+    should reach 100 files after about 100 days of changes: about four rounds a year, about
+    3 GB a year. The previous rule (more than 5 delete files in a table) would have started one
+    every week, about 41 GB a year. `fct_station_month` holds one row per station and month, and
+    each day changes the current month of every station that reports, so its deleted share can
+    reach 10% within weeks; a round there copies 26 MB.
 - **Snapshots are never expired.** DuckDB 2.0.1 does have `iceberg_expire_snapshots`. In a
   throwaway warehouse, it removed old snapshots and deleted no file, not even the files that only
   those snapshots used ([measurements](docs/measurements.md#snapshot-expiry);
@@ -296,7 +318,7 @@ Other limitations:
 | `make backfill YEARS=1990...1999` | Syncs a range of years into RAW, in one run |
 | `make backfill-all` | Syncs every year NOAA publishes, one run per range of consecutive years. `ARGS=--dry-run` prints the plan. |
 | `make full-refresh` | Rebuilds every dbt model from scratch, for example after a large backfill: a first build is a plain insert, and merging is slow per row. dbt builds each model into a new table, swaps it in by renaming, and drops the old table: the model's snapshot history starts again, and the old files stay in the store. Run so far only on the test fixture, not on the default years ([measurements](docs/measurements.md#dbt-build---full-refresh-on-the-test-fixture)). |
-| `make compact` | Compacts the tables that need it. `ARGS=--all` compacts every maintained table. |
+| `make compact` | Compacts the tables that have a partition past a threshold (see [Known limitations](#known-limitations)) and prints why. `ARGS=--all` compacts every maintained table. |
 | `make dev` | The Dagster UI, with the run history in `.dagster_home` |
 | `make lint` | `ruff check` and `ruff format --check` |
 | `make test` | Unit tests, offline |

@@ -8,6 +8,9 @@ ENV = [
     "LAKEHOUSE_THREADS",
     "LAKEHOUSE_LOCK_PATH",
     "LAKEHOUSE_MAX_DELETE_SHARE",
+    "LAKEHOUSE_COMPACT_DELETE_SHARE",
+    "LAKEHOUSE_COMPACT_DELETE_FILES",
+    "LAKEHOUSE_COMPACT_SMALL_FILES",
 ]
 
 
@@ -20,6 +23,11 @@ def test_defaults(monkeypatch):
     assert s.source_root == "s3://noaa-ghcn-pds"
     assert (s.memory_limit, s.threads, s.max_delete_share) == ("3GB", 4, 0.05)
     assert s.lock_path == REPO_ROOT / ".lakehouse.lock"
+    assert (s.compact_delete_share, s.compact_delete_files, s.compact_small_files) == (
+        0.10,
+        100,
+        100,
+    )
 
 
 def test_environment_overrides(monkeypatch):
@@ -28,3 +36,11 @@ def test_environment_overrides(monkeypatch):
     monkeypatch.setenv("LAKEHOUSE_MAX_DELETE_SHARE", "1")
     s = Settings.from_env()
     assert (s.warehouse, s.threads, s.max_delete_share) == ("test_ab12", 2, 1.0)
+
+
+def test_compaction_thresholds_come_from_the_environment(monkeypatch):
+    monkeypatch.setenv("LAKEHOUSE_COMPACT_DELETE_SHARE", "0.25")
+    monkeypatch.setenv("LAKEHOUSE_COMPACT_DELETE_FILES", "7")
+    monkeypatch.setenv("LAKEHOUSE_COMPACT_SMALL_FILES", "3")
+    s = Settings.from_env()
+    assert (s.compact_delete_share, s.compact_delete_files, s.compact_small_files) == (0.25, 7, 3)

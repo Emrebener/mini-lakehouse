@@ -452,6 +452,35 @@ lake.marts.fct_station_month: no compaction needed
 - A second `make compact` reported "no compaction needed" for all four tables (0.69 s). A
   `dbt build` afterwards passed 32 of 32 nodes and wrote no snapshot.
 
+### What a round costs, and the thresholds after the final review
+
+Reasoning from the file sizes, not a run. On 2026-12-02 after the rewrite above, the data files of
+the two years the daily refresh changes were, from `iceberg_files`:
+
+| Table | 2025 | 2026 | Both |
+|---|---|---|---|
+| raw.ghcn_daily | 122,301,871 | 98,273,348 | 220,575,219 |
+| staging.stg_ghcn__observations | 125,145,022 | 99,104,330 | 224,249,352 |
+| marts.fct_daily_weather | 173,768,754 | 141,758,698 | 315,527,452 |
+| marts.fct_station_month (unpartitioned, whole table) | | | 26,255,705 |
+| Total | | | 786,607,728 |
+
+DuckDB 2.0.1's rewrite has no partition filter (its parameters are `table_name`,
+`target_file_size_bytes`, `min_file_size_bytes`, `max_file_size_bytes`, `min_input_files`,
+`max_files_to_rewrite`, `rewrite_all` and `output_spec_id`, from `duckdb_functions()`), so a
+round rewrites every partition that holds two files under 384 MiB: after a few days of changes,
+both years. The first rule (more than 5 reachable delete files, or 20 mergeable small files, in a
+table) would have been crossed within a week, so the weekly job would copy those 786,607,728
+bytes every week, about 41 GB a year that nothing frees.
+
+The rule now judges each partition: its position-delete rows (`content` 1, `record_count`) at
+least 10% of its data rows, at least 100 delete files, or more than 100 small files to merge.
+In a throwaway table, each `DELETE` wrote one position-delete file per data file it removed rows
+from (`test_maintenance.py::two_year_table`). A day of changes therefore adds one small data file
+and one or more delete files to each partition it changes; at the measured day's 3 changed rows of
+36,355,786, the deleted share stays far below 10%. Expected, not measured: a round for the three
+large tables after about 100 days of daily changes.
+
 ## Checks made while writing the docs
 
 Run on 2026-12-02 between 06:59 and 07:49 UTC, on the same machine, mostly in throwaway

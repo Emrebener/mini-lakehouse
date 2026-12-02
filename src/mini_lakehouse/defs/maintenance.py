@@ -3,14 +3,15 @@
 import dagster as dg
 
 from mini_lakehouse.defs.resources import LakehouseResource
-from mini_lakehouse.maintenance import compact_all
+from mini_lakehouse.maintenance import Thresholds, compact_all
 
 
 @dg.op
 def compact_tables(context: dg.OpExecutionContext, lakehouse: LakehouseResource) -> None:
     """Compact every maintained table that needs it, holding the writer lock once for all."""
+    thresholds = Thresholds.from_settings(lakehouse.settings())
     with lakehouse.writer() as con:
-        compact_all(con, log=context.log.info)
+        compact_all(con, thresholds, log=context.log.info)
 
 
 @dg.job

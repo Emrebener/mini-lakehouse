@@ -14,6 +14,12 @@ class Settings:
     threads: int
     lock_path: Path
     max_delete_share: float
+    # When a partition needs compaction (maintenance.py): its position-delete rows reach this
+    # share of its data rows, it holds this many delete files, or it holds more than this many
+    # small data files that a rewrite can merge.
+    compact_delete_share: float
+    compact_delete_files: int
+    compact_small_files: int
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -29,4 +35,9 @@ class Settings:
             threads=int(env.get("LAKEHOUSE_THREADS", "4")),
             lock_path=Path(env.get("LAKEHOUSE_LOCK_PATH", REPO_ROOT / ".lakehouse.lock")),
             max_delete_share=float(env.get("LAKEHOUSE_MAX_DELETE_SHARE", "0.05")),
+            # A daily refresh adds about one delete file and one small data file to each
+            # partition it changes, so the two counts take about 100 days of changes to reach.
+            compact_delete_share=float(env.get("LAKEHOUSE_COMPACT_DELETE_SHARE", "0.10")),
+            compact_delete_files=int(env.get("LAKEHOUSE_COMPACT_DELETE_FILES", "100")),
+            compact_small_files=int(env.get("LAKEHOUSE_COMPACT_SMALL_FILES", "100")),
         )

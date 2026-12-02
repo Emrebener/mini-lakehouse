@@ -148,15 +148,19 @@ breaks lineage and `tests/unit/test_definitions.py`.
   before `dg launch`, so Dagster sees the new models and tests.
 
 **Compaction (`maintenance.py`).** DuckDB 2.0.1's `iceberg_rewrite_data_files` picks data files by
-size only and never rewrites a lone file. `needs_compaction` therefore counts only what a rewrite
-can reach: small files that share a partition (R27), delete files in a partition the rewrite will
-choose (R30, R31), and data files of an older partition spec (R32). Every rewrite leaves the
-replaced files in the store; nothing frees them.
+size only, never rewrites a lone file, and takes no partition filter. `compaction_reasons` judges
+each partition the rewrite can reach (R30, R31): position-delete rows at least
+`LAKEHOUSE_COMPACT_DELETE_SHARE` (0.10) of its data rows, at least `LAKEHOUSE_COMPACT_DELETE_FILES`
+(100) delete files, or more than `LAKEHOUSE_COMPACT_SMALL_FILES` (100) small files that share it
+(R27). Data files of an older partition spec always count (R32). A table-wide count would start a
+round every week under the daily refresh. `compact`, `compact_all` and `needs_compaction` take a
+`Thresholds`; without one they read the environment. Every rewrite leaves the replaced files in
+the store; nothing frees them.
 
 **Settings** come from the environment (`settings.Settings.from_env`): `LAKEHOUSE_CATALOG_URI`,
 `LAKEHOUSE_WAREHOUSE` (default `lakehouse`), `GHCN_SOURCE_ROOT` (default `s3://noaa-ghcn-pds`),
 `LAKEHOUSE_MEMORY_LIMIT` (3GB), `LAKEHOUSE_THREADS` (4), `LAKEHOUSE_LOCK_PATH`,
-`LAKEHOUSE_MAX_DELETE_SHARE` (0.05). Threads matter: at 3GB, 6 threads ran dbt's `unique` test on
+`LAKEHOUSE_MAX_DELETE_SHARE` (0.05), and the three compaction thresholds above. Threads matter: at 3GB, 6 threads ran dbt's `unique` test on
 `fct_daily_weather` out of memory in 3 of 4 runs (`docs/measurements.md`).
 
 **No storage keys in clients.** Only Lakekeeper's warehouse credential holds one. DuckDB attaches

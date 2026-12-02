@@ -39,3 +39,4 @@ addopts = "-m 'not integration'"
 
 [tool.ruff]
 line-length = 100
+extend-exclude = ["docs"]

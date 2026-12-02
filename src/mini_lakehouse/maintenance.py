@@ -34,12 +34,20 @@ class CompactionResult:
 def _file_counts(
     con: duckdb.DuckDBPyConnection, table: str, small_file_bytes: int
 ) -> tuple[int, int, int]:
-    """(data files, delete files, data files smaller than small_file_bytes)."""
+    """(data files, delete files, mergeable small data files).
+
+    A small file is mergeable when another small data file shares its partition (same spec id
+    and partition value): the rewrite merges files within a partition only, so a lone small
+    file in its partition can never be compacted away.
+    """
     return con.execute(
-        "SELECT count(*) FILTER (WHERE content = 0), "
-        "count(*) FILTER (WHERE content <> 0), "
-        "count(*) FILTER (WHERE content = 0 AND file_size_in_bytes < ?) "
-        f"FROM iceberg_files({table})",
+        "WITH files AS (SELECT content, spec_id, partition, file_size_in_bytes "
+        f"FROM iceberg_files({table})), "
+        "small AS (SELECT count(*) AS n FROM files WHERE content = 0 AND file_size_in_bytes < ? "
+        "GROUP BY spec_id, partition HAVING count(*) >= 2) "
+        "SELECT (SELECT count(*) FROM files WHERE content = 0), "
+        "(SELECT count(*) FROM files WHERE content <> 0), "
+        "(SELECT coalesce(sum(n), 0) FROM small)",
         [small_file_bytes],
     ).fetchone()
 

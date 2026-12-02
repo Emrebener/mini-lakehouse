@@ -31,3 +31,20 @@ def test_nothing_happens_below_the_threshold(lake, src):
     snapshot = sync_year(con, src, 2025).snapshot_id
     assert compact(con, T) is None
     assert latest_snapshot_id(con, T) == snapshot
+
+
+def test_single_file_partitions_cannot_be_merged_so_they_do_not_trigger(lake):
+    con = lake
+    con.execute("CREATE SCHEMA lake.maint")
+    con.execute("CREATE TABLE lake.maint.by_year (d DATE, v INT)")
+    con.execute("ALTER TABLE lake.maint.by_year SET PARTITIONED BY (year(d))")
+    for year in range(2000, 2025):
+        con.execute(f"INSERT INTO lake.maint.by_year VALUES ('{year}-01-01', 1)")
+    table = "lake.maint.by_year"
+    # 25 small files, one per partition: a rewrite has nothing to merge.
+    assert not needs_compaction(con, table, max_small_files=20)
+
+    for year in range(2000, 2011):
+        con.execute(f"INSERT INTO {table} VALUES ('{year}-02-01', 2)")
+    # 11 partitions now hold two small files each: 22 mergeable files.
+    assert needs_compaction(con, table, max_small_files=20)

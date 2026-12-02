@@ -66,7 +66,13 @@ def validate_source(
                 raise SourceError(
                     f"{label}: {outside} source rows fall outside the scope ({scope})"
                 )
-    except (duckdb.IOException, duckdb.InvalidInputException) as err:
+    except duckdb.IOException as err:
+        # Only missing files are the source's fault. An HTTP error (HTTPException, e.g. S3
+        # throttling) or a failed connection is often temporary: it propagates for a retry.
+        if isinstance(err, duckdb.HTTPException) or "No files found" not in str(err):
+            raise
+        raise SourceError(f"{label}: no source files: {err}") from err
+    except duckdb.InvalidInputException as err:  # a corrupt file, or text that does not parse
         raise SourceError(f"{label}: cannot read the source: {err}") from err
     return rows
 

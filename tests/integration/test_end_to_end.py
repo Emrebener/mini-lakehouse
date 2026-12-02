@@ -1,5 +1,7 @@
 """The whole flow through Dagster: RAW syncs, dbt build, a changed source, and failures."""
 
+from datetime import UTC, datetime
+
 import dagster as dg
 import pytest
 
@@ -62,6 +64,18 @@ def test_sync_then_dbt_then_a_changed_source(lake, test_settings, tmp_path):
     ).fetchone() == (1,)
 
 
+def materializations(result) -> list[dg.AssetMaterialization]:
+    return [
+        e.step_materialization_data.materialization
+        for e in result.get_asset_materialization_events()
+    ]
+
+
+def by_partition(result, name) -> dict:
+    """One metadata value per materialized partition."""
+    return {m.partition: m.metadata[name].value for m in materializations(result)}
+
+
 def test_a_range_of_years_in_one_run(lake, test_settings, tmp_path):
     resources = lakehouse_resources(test_settings, make_source(tmp_path))
     result = dg.materialize(
@@ -76,6 +90,32 @@ def test_a_range_of_years_in_one_run(lake, test_settings, tmp_path):
     assert connect(test_settings).execute(
         "SELECT count(*) FROM lake.raw.ghcn_daily"
     ).fetchone() == (10,)
+    # Each year carries its own sync's numbers, not the run's totals.
+    assert by_partition(result, "source_rows") == {"2024": 6, "2025": 4}
+    assert by_partition(result, "inserted") == {"2024": 6, "2025": 4}
+    files = {
+        year: list((tmp_path / f"parquet/by_year/YEAR={year}").glob("*/*.parquet"))
+        for year in ("2024", "2025")
+    }
+    assert by_partition(result, "source_files") == {"2024": 3, "2025": 4}
+    assert by_partition(result, "source_bytes") == {
+        year: sum(f.stat().st_size for f in paths) for year, paths in files.items()
+    }
+
+
+def test_the_current_year_without_files_is_skipped(lake, test_settings, tmp_path):
+    # NOAA publishes a new year's folder only once it has data for it.
+    year = str(datetime.now(UTC).year)
+    resources = lakehouse_resources(test_settings, make_source(tmp_path))  # 2024 and 2025 only
+    result = dg.materialize([raw_ghcn_daily], resources=resources, partition_key=year)
+    assert result.success
+    [skipped] = materializations(result)
+    assert skipped.partition == year and "skipped" in skipped.metadata
+    assert skipped.metadata["source_files"].value == 0
+    assert connect(test_settings).execute(
+        "SELECT count(*) FROM information_schema.tables "
+        "WHERE table_catalog = 'lake' AND table_name = 'ghcn_daily'"
+    ).fetchone() == (0,)
 
 
 def test_a_bad_year_fails_without_retries(lake, test_settings, tmp_path):

@@ -2,7 +2,13 @@ from datetime import date
 
 import duckdb
 
-from mini_lakehouse.source import GhcnSource, elements_sql
+from mini_lakehouse.source import (
+    ELEMENTS_CSV,
+    STATIONS_FILE,
+    GhcnSource,
+    elements_files_sql,
+    elements_sql,
+)
 from tests.support.ghcn_fixture import make_source
 
 
@@ -62,6 +68,17 @@ def test_countries_and_states(tmp_path):
     src = make_source(tmp_path)
     assert ("AE", "United Arab Emirates") in duckdb.sql(src.countries_sql()).fetchall()
     assert ("NY", "NEW YORK") in duckdb.sql(src.states_sql()).fetchall()
+
+
+def test_file_count_and_size(tmp_path):
+    src = make_source(tmp_path)
+    year_files = list((tmp_path / "parquet/by_year/YEAR=2024").glob("ELEMENT=*/*.parquet"))
+    size = sum(f.stat().st_size for f in year_files)
+    assert duckdb.sql(src.year_files_sql(2024)).fetchall() == [(3, size)]
+    assert duckdb.sql(src.year_files_sql(1999)).fetchall() == [(0, 0)]  # no files: no error
+    stations = (tmp_path / STATIONS_FILE).stat().st_size
+    assert duckdb.sql(src.reference_files_sql(STATIONS_FILE)).fetchall() == [(1, stations)]
+    assert duckdb.sql(elements_files_sql()).fetchall() == [(1, ELEMENTS_CSV.stat().st_size)]
 
 
 def test_elements_sql():

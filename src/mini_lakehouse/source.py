@@ -5,6 +5,18 @@ from dataclasses import dataclass
 from mini_lakehouse.settings import REPO_ROOT
 
 ELEMENTS_CSV = REPO_ROOT / "reference" / "ghcn_elements.csv"
+STATIONS_FILE = "ghcnd-stations.txt"
+COUNTRIES_FILE = "ghcnd-countries.txt"
+STATES_FILE = "ghcnd-states.txt"
+
+
+def files_sql(pattern: str) -> str:
+    """The number and total size in bytes of the files matching `pattern`; (0, 0) if none match.
+
+    Only `size` is selected, so DuckDB lists the files (and sends a HEAD over HTTP) but does not
+    read them.
+    """
+    return f"SELECT count(*) AS files, coalesce(sum(size), 0) AS bytes FROM read_blob('{pattern}')"
 
 
 def _fixed(col: str, start: int, end: int) -> str:
@@ -18,6 +30,12 @@ class GhcnSource:
 
     def year_glob(self, year: int) -> str:
         return f"{self.root}/parquet/by_year/YEAR={year}/*/*.parquet"
+
+    def year_files_sql(self, year: int) -> str:
+        return files_sql(self.year_glob(year))
+
+    def reference_files_sql(self, name: str) -> str:
+        return files_sql(f"{self.root}/{name}")
 
     def year_scope(self, year: int) -> str:
         return f"obs_date BETWEEN DATE '{year}-01-01' AND DATE '{year}-12-31'"
@@ -55,19 +73,19 @@ class GhcnSource:
                 {_fixed("line", 73, 75)} AS gsn_flag,
                 {_fixed("line", 77, 79)} AS hcn_crn_flag,
                 {_fixed("line", 81, 85)} AS wmo_id
-            FROM {self._lines("ghcnd-stations.txt")}
+            FROM {self._lines(STATIONS_FILE)}
         """
 
     def countries_sql(self) -> str:
         return f"""
             SELECT {_fixed("line", 1, 2)} AS code, {_fixed("line", 4, 64)} AS name
-            FROM {self._lines("ghcnd-countries.txt")}
+            FROM {self._lines(COUNTRIES_FILE)}
         """
 
     def states_sql(self) -> str:
         return f"""
             SELECT {_fixed("line", 1, 2)} AS code, {_fixed("line", 4, 50)} AS name
-            FROM {self._lines("ghcnd-states.txt")}
+            FROM {self._lines(STATES_FILE)}
         """
 
 
@@ -78,3 +96,7 @@ def elements_sql() -> str:
         f"FROM read_csv('{ELEMENTS_CSV}', header = true, columns = {{'element': 'VARCHAR', "
         "'description': 'VARCHAR', 'unit': 'VARCHAR', 'scale': 'DOUBLE'})"
     )
+
+
+def elements_files_sql() -> str:
+    return files_sql(str(ELEMENTS_CSV))

@@ -4,7 +4,7 @@ import dataclasses
 import os
 import shutil
 import sys
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 import dagster as dg
@@ -12,6 +12,7 @@ import dagster as dg
 from mini_lakehouse.dbt_project import dbt_environment
 from mini_lakehouse.dbt_runtime import MANIFEST_DIR
 from mini_lakehouse.definitions import defs as load_definitions
+from mini_lakehouse.defs import automation
 from mini_lakehouse.defs.automation import daily_reference_refresh, daily_refresh
 from mini_lakehouse.defs.dbt import lakehouse_dbt_assets
 from mini_lakehouse.defs.ingestion import YEARS
@@ -61,7 +62,20 @@ def test_every_resource_is_provided():
 
 def test_year_partitions():
     keys = YEARS.get_partition_keys()
-    assert keys[0] == "1750" and keys[-1] == str(date.today().year)
+    assert keys[0] == "1750" and keys[-1] == str(datetime.now(UTC).year)
+
+
+def test_daily_refresh_on_new_years_day_stops_at_the_last_known_year(monkeypatch):
+    # dg dev started in 2026 and still running on 1 January 2027: YEARS ends at 2026.
+    monkeypatch.setattr(
+        automation, "YEARS", dg.StaticPartitionsDefinition([str(y) for y in range(1750, 2027)])
+    )
+    context = dg.build_schedule_context(
+        scheduled_execution_time=datetime(2027, 1, 1, 12, tzinfo=UTC)
+    )
+    [request] = daily_refresh.evaluate_tick(context).run_requests
+    assert request.tags["dagster/asset_partition_range_start"] == "2026"
+    assert request.tags["dagster/asset_partition_range_end"] == "2026"
 
 
 def test_daily_refresh_requests_two_years_and_the_reference_tables():

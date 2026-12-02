@@ -12,4 +12,6 @@ jobs:
       - run: make lint
       # The tests parse the dbt project, and dbt always runs with the project's driver manifest.
       - run: uv run python scripts/setup_driver.py
+      # A unit test reads from a refused HTTP port; install httpfs here so the tests stay offline.
+      - run: uv run python -c "import duckdb; duckdb.sql('INSTALL httpfs')"
       - run: make test

@@ -4,9 +4,12 @@ Nothing runs on its own until the two schedules and the automation sensor
 (`default_automation_condition_sensor`) are switched on in the UI while `dg dev` runs.
 """
 
+from datetime import UTC
+
 import dagster as dg
 
 from mini_lakehouse.defs.ingestion import (
+    YEARS,
     raw_ghcn_countries,
     raw_ghcn_daily,
     raw_ghcn_elements,
@@ -38,13 +41,18 @@ raw_reference_job = dg.define_asset_job(
 
 @dg.schedule(job=raw_daily_job, cron_schedule=DAILY_CRON, execution_timezone="UTC")
 def daily_refresh(context: dg.ScheduleEvaluationContext) -> list[dg.RunRequest]:
-    """The previous and the current year in one run. Older years change only by backfill."""
-    year = context.scheduled_execution_time.year
+    """The previous and the current year in one run. Older years change only by backfill.
+
+    YEARS is fixed when the code location loads, so on 1 January a `dg dev` started the year
+    before has no key for the new year yet: the range then stops at the last year it knows.
+    """
+    year = context.scheduled_execution_time.astimezone(UTC).year
+    last = int(YEARS.get_partition_keys()[-1])
     return [
         dg.RunRequest(
             tags={
-                "dagster/asset_partition_range_start": str(year - 1),
-                "dagster/asset_partition_range_end": str(year),
+                "dagster/asset_partition_range_start": str(min(year - 1, last)),
+                "dagster/asset_partition_range_end": str(min(year, last)),
             }
         )
     ]

@@ -1,3 +1,6 @@
+import http.server
+import threading
+
 import duckdb
 import pytest
 
@@ -90,6 +93,41 @@ def test_validate_source_rejects_an_unreadable_file(con, tmp_path):
         validate_source(
             con,
             source_sql=f"SELECT * FROM read_parquet('{tmp_path}/bad.parquet')",
+            key=KEY,
+            scope=None,
+            label="year 2031",
+        )
+
+
+@pytest.fixture
+def http_503():
+    """A local HTTP server that answers every request with 503, as S3 does when throttling."""
+
+    class Unavailable(http.server.BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            self.send_error(503)
+
+        do_GET = do_HEAD
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Unavailable)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_address[1]}"
+    server.shutdown()
+
+
+@pytest.mark.parametrize("which", ["connection refused", "HTTP 503"])
+def test_validate_source_lets_network_errors_through_for_a_retry(con, http_503, which):
+    # Not SourceError: the asset's RetryPolicy retries these, as they are often temporary.
+    url = "http://127.0.0.1:1" if which == "connection refused" else http_503
+    con.execute("INSTALL httpfs; LOAD httpfs")  # CI installs it before the unit tests
+    con.execute("SET http_retries = 0")  # DuckDB's own retries of a 503 take about a minute
+    with pytest.raises(duckdb.IOException):
+        validate_source(
+            con,
+            source_sql=f"SELECT * FROM read_parquet('{url}/x.parquet')",
             key=KEY,
             scope=None,
             label="year 2031",

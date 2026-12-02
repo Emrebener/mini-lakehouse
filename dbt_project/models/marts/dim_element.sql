@@ -19,7 +19,9 @@ with new as (
 
 {% if is_incremental() %}
 , current as (
-    select element, description, unit, scale from {{ this }}
+    select element, description, unit, scale
+    from {{ this }}
+    where not _is_deleted  -- live rows only: see delete_tombstones.sql
 )
 
 select *, false as _is_deleted from (select * from new except select * from current)

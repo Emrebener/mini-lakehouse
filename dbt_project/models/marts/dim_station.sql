@@ -31,6 +31,7 @@ with new as (
         station_id, station_name, latitude, longitude, elevation_m, state_code, state_name,
         country_code, country_name, is_gsn, climate_network, wmo_id
     from {{ this }}
+    where not _is_deleted  -- live rows only: see delete_tombstones.sql
 )
 
 select *, false as _is_deleted from (select * from new except select * from current)

@@ -23,6 +23,7 @@ with daily as (
         cast(prcp_mm as decimal(18, 1)) as prcp_mm,
         snow_mm
     from {{ ref('fct_daily_weather') }}
+    where not _is_deleted  -- a tombstone left by an interrupted run: see delete_tombstones.sql
 ),
 
 new as (
@@ -36,7 +37,8 @@ new as (
         cast(sum(snow_mm) as bigint) as total_snow_mm,
         count(tmax_c) as days_with_tmax,
         count(tmin_c) as days_with_tmin,
-        count(prcp_mm) as days_with_prcp
+        count(prcp_mm) as days_with_prcp,
+        count(snow_mm) as days_with_snow
     from daily
     group by station_id, month_start
 )
@@ -45,8 +47,9 @@ new as (
 , current as (
     select
         station_month_id, station_id, month_start, avg_tmax_c, avg_tmin_c, total_prcp_mm,
-        total_snow_mm, days_with_tmax, days_with_tmin, days_with_prcp
+        total_snow_mm, days_with_tmax, days_with_tmin, days_with_prcp, days_with_snow
     from {{ this }}
+    where not _is_deleted  -- live rows only: see delete_tombstones.sql
 )
 
 select *, false as _is_deleted from (select * from new except select * from current)

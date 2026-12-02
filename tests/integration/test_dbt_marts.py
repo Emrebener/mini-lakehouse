@@ -76,6 +76,11 @@ def test_first_build(lake, src, test_settings):
         f"WHERE station_id = '{A}' AND month_start = DATE '2024-01-01'"
     ).fetchone()
     assert month == approx((29.0, 23.3, 1.2, 2))
+    snow = c.execute(
+        f"SELECT total_snow_mm, days_with_snow FROM {MONTH} "
+        f"WHERE station_id = '{B}' AND month_start = DATE '2025-01-01'"
+    ).fetchone()
+    assert snow == (5, 1)
     assert c.execute(f"SELECT count(*) FROM {MONTH}").fetchone() == (4,)
     assert c.execute(f"SELECT count(*) FROM {STATION}").fetchone() == (5,)
     assert c.execute(f"SELECT count(*) FROM {ELEMENT}").fetchone()[0] >= 5
@@ -179,3 +184,41 @@ def test_a_build_after_a_deletion_only_change_writes_nothing_again(
     after_deletion = snapshots(test_settings)
     build(test_settings, "staging", "marts")
     assert snapshots(test_settings) == after_deletion
+
+
+# R22: the merge and the post-hook delete commit separately. A run that dies between them leaves
+# a tombstone (a row with _is_deleted = true) behind. The next run must not treat it as a live row.
+
+
+@pytest.mark.parametrize(
+    ("table", "key"),
+    [
+        (STATION, "station_id = 'ACW00011647'"),  # a station without observations
+        (ELEMENT, "element = 'TMAX'"),
+        (MONTH, f"station_month_id = '{A}|2024-01-01'"),
+    ],
+)
+def test_a_leftover_tombstone_does_not_delete_a_live_row(lake, src, test_settings, table, key):
+    """The key was withdrawn and has returned with the same values: the next run must write it
+    back as live, not leave it for the delete."""
+    load_raw(lake, src)
+    build(test_settings, "staging", "marts")
+    live = connect(test_settings).execute(f"SELECT * FROM {table} WHERE {key}").fetchall()
+    assert len(live) == 1
+    connect(test_settings).execute(f"UPDATE {table} SET _is_deleted = true WHERE {key}")
+    build(test_settings, "staging", "marts")
+    assert connect(test_settings).execute(f"SELECT * FROM {table} WHERE {key}").fetchall() == live
+
+
+def test_the_month_fact_ignores_a_leftover_daily_tombstone(lake, src, test_settings):
+    """B's only January 2025 day is left as a tombstone (as the merge writes it: no values) and
+    only the month fact is built next: that month must go, not stay as a row with no values."""
+    load_raw(lake, src)
+    build(test_settings, "staging", "marts")
+    connect(test_settings).execute(
+        f"UPDATE {DAILY} SET _is_deleted = true, tmax_c = NULL, tmin_c = NULL, prcp_mm = NULL, "
+        f"snow_mm = NULL, snwd_mm = NULL WHERE daily_weather_id = '{B}|2025-01-01'"
+    )
+    build(test_settings, "fct_station_month")
+    month = f"SELECT count(*) FROM {MONTH} WHERE station_month_id = '{B}|2025-01-01'"
+    assert connect(test_settings).execute(month).fetchone() == (0,)

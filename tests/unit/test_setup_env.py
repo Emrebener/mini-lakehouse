@@ -1,4 +1,5 @@
 import os
+import shutil
 import stat
 import subprocess
 
@@ -41,3 +42,23 @@ def test_lakekeeper_setup_rejects_a_warehouse_name_it_cannot_quote():
     )
     assert result.returncode == 2
     assert "warehouse name must be" in result.stderr
+
+
+def test_setup_env_needs_openssl_and_writes_nothing_without_it(tmp_path):
+    # Without openssl, `$(openssl rand ...)` would leave every secret empty, and the next run
+    # would keep that file.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in ("cat", "chmod"):
+        (bin_dir / tool).symlink_to(shutil.which(tool))
+    env_file = tmp_path / ".env"
+    result = subprocess.run(
+        [shutil.which("bash"), str(REPO_ROOT / "scripts/setup_env.sh")],
+        env={"PATH": str(bin_dir), "ENV_FILE": str(env_file)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "openssl" in result.stderr
+    assert not env_file.exists()

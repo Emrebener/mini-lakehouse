@@ -13,6 +13,7 @@ from mini_lakehouse.defs.resources import GhcnSourceResource, LakehouseResource
 from mini_lakehouse.settings import Settings
 from mini_lakehouse.source import (
     COUNTRIES_FILE,
+    FIRST_YEAR,
     STATES_FILE,
     STATIONS_FILE,
     GhcnSource,
@@ -35,7 +36,7 @@ def current_year() -> int:
     return datetime.now(UTC).year
 
 
-YEARS = dg.StaticPartitionsDefinition([str(year) for year in range(1750, current_year() + 1)])
+YEARS = dg.StaticPartitionsDefinition([str(year) for year in range(FIRST_YEAR, current_year() + 1)])
 
 # Reading NOAA's bucket or talking to the catalog can fail for a moment: retry with growing pauses.
 RETRY = dg.RetryPolicy(max_retries=3, delay=10, backoff=dg.Backoff.EXPONENTIAL)

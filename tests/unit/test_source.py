@@ -9,7 +9,7 @@ from mini_lakehouse.source import (
     elements_files_sql,
     elements_sql,
 )
-from tests.support.ghcn_fixture import make_source
+from tests.support.ghcn_fixture import make_source, make_source_with_gap
 
 
 def test_year_glob_and_scope():
@@ -87,3 +87,9 @@ def test_elements_sql():
     rows = result.fetchall()
     assert len(rows) == 10
     assert next(r for r in rows if r[0] == "TMAX") == ("TMAX", "Maximum temperature", "degC", 0.1)
+
+
+def test_published_years_come_from_one_listing_of_the_source(tmp_path):
+    src = make_source_with_gap(tmp_path)
+    (tmp_path / "parquet/by_year/YEAR=2019").mkdir()  # a folder without files is not a year
+    assert duckdb.sql(src.published_years_sql()).fetchall() == [(2020,), (2024,), (2025,)]

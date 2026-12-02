@@ -1,4 +1,4 @@
-.PHONY: setup up down lint test test-integration dev load backfill full-refresh compact
+.PHONY: setup up down lint test test-integration dev load backfill backfill-all full-refresh compact
 
 CURRENT_YEAR := $(shell date -u +%Y)
 
@@ -43,6 +43,12 @@ load:
 backfill:
 	@test -n "$(YEARS)" || { echo "Usage: make backfill YEARS=1990...1999"; exit 1; }
 	DAGSTER_HOME=$(PWD)/.dagster_home uv run dg launch --assets raw/ghcn_daily --partition-range "$(YEARS)"
+
+# The full history: every year NOAA publishes, one run per range of consecutive years (NOAA has
+# no files for 1751 to 1762, and a range over a past year without files fails).
+# ARGS=--dry-run lists the ranges and launches nothing.
+backfill-all:
+	DAGSTER_HOME=$(PWD)/.dagster_home uv run python -m mini_lakehouse.backfill $(ARGS)
 
 # Rebuild every dbt model from scratch, e.g. after a large backfill: merging is slow per row.
 full-refresh:

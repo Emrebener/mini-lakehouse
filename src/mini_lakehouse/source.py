@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 from mini_lakehouse.settings import REPO_ROOT
 
+FIRST_YEAR = 1750  # the first year in NOAA's yearly files, and the first partition
 ELEMENTS_CSV = REPO_ROOT / "reference" / "ghcn_elements.csv"
 STATIONS_FILE = "ghcnd-stations.txt"
 COUNTRIES_FILE = "ghcnd-countries.txt"
@@ -33,6 +34,14 @@ class GhcnSource:
 
     def year_files_sql(self, year: int) -> str:
         return files_sql(self.year_glob(year))
+
+    def published_years_sql(self) -> str:
+        """The years with at least one Parquet file. Only file names are needed: over S3 this is
+        one listing of the by_year/ prefix, and no file is read."""
+        return (
+            "SELECT DISTINCT CAST(regexp_extract(file, '/YEAR=([0-9]+)/', 1) AS INTEGER) AS year "
+            f"FROM glob('{self.root}/parquet/by_year/*/*/*.parquet') ORDER BY year"
+        )
 
     def reference_files_sql(self, name: str) -> str:
         return files_sql(f"{self.root}/{name}")

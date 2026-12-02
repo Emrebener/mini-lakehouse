@@ -69,3 +69,15 @@ def make_source(root: Path) -> GhcnSource:
         write_year(root, year, rows)
     write_reference(root)
     return GhcnSource(str(root))
+
+
+# A year apart from the others, so the published years have a gap (as NOAA's 1751 to 1762 do).
+GAP_YEAR = 2020
+GAP_YEAR_ROWS: list[Obs] = [(A, "20200101", "TMAX", 100, None), (B, "20200102", "PRCP", 3, None)]
+
+
+def make_source_with_gap(root: Path) -> GhcnSource:
+    """make_source plus GAP_YEAR: published years 2020, 2024 and 2025."""
+    src = make_source(root)
+    write_year(root, GAP_YEAR, GAP_YEAR_ROWS)
+    return src

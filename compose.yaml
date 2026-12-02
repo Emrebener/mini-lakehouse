@@ -1,0 +1,166 @@
+# Postgres, the Lakekeeper catalog and SeaweedFS (S3 + STS). Published ports bind to
+# loopback only. Postgres is not published at all: only Lakekeeper talks to it.
+name: mini-lakehouse
+
+x-lakekeeper-env: &lakekeeper-env
+  LAKEKEEPER__PG_ENCRYPTION_KEY: ${LAKEKEEPER_PG_ENCRYPTION_KEY}
+  LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://postgres:${POSTGRES_PASSWORD}@db:5432/postgres
+  LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://postgres:${POSTGRES_PASSWORD}@db:5432/postgres
+  RUST_LOG: info
+
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -p 5432 -d postgres"]
+      interval: 2s
+      timeout: 10s
+      retries: 5
+      start_period: 10s
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  lakekeeper-migrate:
+    image: quay.io/lakekeeper/catalog:v0.15.1
+    environment: *lakekeeper-env
+    restart: "no"
+    command: ["migrate"]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  lakekeeper:
+    image: quay.io/lakekeeper/catalog:v0.15.1
+    environment: *lakekeeper-env
+    command: ["serve"]
+    healthcheck:
+      test: ["CMD", "/home/nonroot/lakekeeper", "healthcheck"]
+      interval: 1s
+      timeout: 10s
+      retries: 3
+      start_period: 3s
+    depends_on:
+      lakekeeper-migrate:
+        condition: service_completed_successfully
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8181:8181"
+      - "[::1]:8181:8181"
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.36
+    # The flags Lakekeeper's CI uses, plus -s3.port.iceberg=0 to switch off SeaweedFS's own
+    # Iceberg catalog: here it is only an S3 store with an STS endpoint.
+    command:
+      - mini
+      - -dir=/data
+      - -bucket=lakehouse
+      - -ip.bind=0.0.0.0
+      - -s3.config=/etc/seaweedfs/iam.json
+      - -s3.iam.config=/etc/seaweedfs/iam.json
+      - -s3.port.iceberg=0
+    environment:
+      AWS_ACCESS_KEY_ID: ${SEAWEED_ACCESS_KEY}
+      AWS_SECRET_ACCESS_KEY: ${SEAWEED_SECRET_KEY}
+    healthcheck:
+      # The image has no healthcheck of its own; anonymous requests get 403, so check the port.
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 8333"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+    configs:
+      - source: seaweedfs-iam
+        target: /etc/seaweedfs/iam.json
+    volumes:
+      - seaweed-data:/data
+    networks:
+      default:
+        aliases:
+          # The catalog tells clients to use this endpoint, so the name must resolve both in
+          # the Compose network and on the host (where *.localhost is loopback).
+          - seaweedfs.localhost
+    ports:
+      - "127.0.0.1:8333:8333"
+      - "[::1]:8333:8333"
+
+  # One-shot: bootstraps the catalog and creates the warehouse, then exits.
+  lakekeeper-setup:
+    image: curlimages/curl:8.11.1
+    entrypoint: ["/bin/sh", "/setup.sh"]
+    restart: "no"
+    environment:
+      SEAWEED_ACCESS_KEY: ${SEAWEED_ACCESS_KEY}
+      SEAWEED_SECRET_KEY: ${SEAWEED_SECRET_KEY}
+    volumes:
+      - ./scripts/lakekeeper_setup.sh:/setup.sh:ro
+    depends_on:
+      lakekeeper:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_healthy
+
+# The IAM file holds the key pair and the STS signing key, so it is rendered from .env here
+# rather than committed. Compose stores it as a config, not as a file in the repository.
+configs:
+  seaweedfs-iam:
+    content: |
+      {
+        "identities": [
+          {
+            "name": "lakekeeper",
+            "credentials": [
+              {
+                "accessKey": "${SEAWEED_ACCESS_KEY}",
+                "secretKey": "${SEAWEED_SECRET_KEY}"
+              }
+            ],
+            "actions": ["Read", "List", "Tagging", "Write"]
+          }
+        ],
+        "sts": {
+          "tokenDuration": "1h",
+          "maxSessionLength": "12h",
+          "issuer": "seaweedfs-sts",
+          "signingKey": "${SEAWEED_STS_SIGNING_KEY}"
+        },
+        "roles": [
+          {
+            "roleName": "LakekeeperVendedRole",
+            "roleArn": "arn:aws:iam::000000000000:role/LakekeeperVendedRole",
+            "trustPolicy": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Principal": "*",
+                  "Action": "sts:AssumeRole"
+                }
+              ]
+            },
+            "attachedPolicies": ["FullAccess"]
+          }
+        ],
+        "policies": [
+          {
+            "name": "FullAccess",
+            "document": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": "*",
+                  "Resource": "*"
+                }
+              ]
+            }
+          }
+        ]
+      }
+
+volumes:
+  pgdata:
+  seaweed-data:

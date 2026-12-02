@@ -1,7 +1,8 @@
 # Mini Lakehouse: Design Spec
 
 - **Date:** 2026-11-30
-- **Status:** Awaiting review
+- **Status:** Built (first version). Section 17 lists what changed during the build; the rest is
+  kept as written before it, with notes where a statement stopped being true.
 - **Repo:** `~/Projeler/mini-lakehouse`
 - **Related:** [postponed work](../../postponed.md); the throwaway spike in `spike/` (not part of
   the repo)
@@ -46,7 +47,9 @@ and inspectable:
    asset checks.
 8. One documented command loads the full history (1750 to 2026) into RAW. It is run once, and its
    time and size go into the README. STAGING and MARTS are built, tested and measured for the
-   default years only; building them over the full history is postponed.
+   default years only; building them over the full history is postponed. (The command is
+   `make backfill-all`, because NOAA has no files for 1751 to 1762; the history went into a
+   second warehouse. Section 17, R29.)
 
 ## 2. Goals, non-goals and anti-goals
 
@@ -107,7 +110,7 @@ get access to storage.
 | | Approach | Trade-off |
 |---|---|---|
 | Garage 2.6 | No STS, so the catalog cannot vend credentials. Every engine holds a long-lived key for the whole bucket. | Lightest (7 to 28 MiB), no warnings, and the client chooses its own endpoint. The catalog's access model is never shown. |
-| **SeaweedFS 4.36, as S3 + STS only** | The catalog asks the store for temporary credentials and returns them with each table. Engines hold no storage key. | Shows the real access model, and the scope is verified. Costs 130 MiB idle and 0.5 to 1.2 GiB under load, an IAM file, and an endpoint name that must resolve on the host and inside Compose. |
+| **SeaweedFS 4.36, as S3 + STS only** | The catalog asks the store for temporary credentials and returns them with each table. Engines hold no storage key. | Shows the real access model, and the scope is verified. Costs 130 MiB idle and 0.5 to 1.2 GiB under load (the build measured up to 2.3 GiB during loads; section 17), an IAM file, and an endpoint name that must resolve on the host and inside Compose. |
 
 **Picked: SeaweedFS**, by Emre, after the spike.
 
@@ -152,7 +155,7 @@ has not confirmed these individually, so check them while reading.
 | Deletions | Rows that vanish from the source are marked, not removed, in RAW and STAGING. MARTS contain no deleted rows. | A removed row leaves nothing for downstream models to notice | Design |
 | Scheduled dbt models | All incremental merges, including small dimensions. No `table` and no `view` models. | dbt rebuilds a `table` with DROP, CREATE, INSERT: not atomic, and the history is lost. This changes "small dimensions are rebuilt" from the conversation. | Design |
 | Marts | `dim_station`, `dim_element`, `fct_daily_weather`, `fct_station_month` | A small star schema plus one aggregate | Design |
-| Reference data | Stations, countries, states | Enough for `dim_station` | Design |
+| Reference data | Stations, countries, states (and the element list, as a RAW table: section 17, R19) | Enough for `dim_station` | Design |
 | Partitioning | RAW observations by year of `obs_date` | Matches the unit NOAA publishes and the unit a sync covers | Design |
 | Iceberg format version | 2 | The default, and what the spike ran on | Design |
 | Daily refresh | The current and the previous year, plus reference data, at 12:00 UTC | NOAA's files carried 09:00 to 10:00 UTC timestamps on the one day checked | Design |
@@ -185,7 +188,8 @@ All of these were installed and run together in the spike, in one Python 3.13 en
 ### 6.2 The source
 
 - **Layout (run):** `s3://noaa-ghcn-pds/parquet/by_year/YEAR=<year>/ELEMENT=<element>/*.parquet`,
-  region `us-east-1`, anonymous access. 14,292 files, 9.6 GB, years 1750 to 2026.
+  region `us-east-1`, anonymous access. 14,292 files, 9.6 GB, years 1750 to 2026. (On
+  2026-12-02: 14,177 files and 9,459,945,082 bytes, and no files for 1751 to 1762. Section 17.)
 - **Columns (run):** `ID`, `DATE` (text, `yyyymmdd`), `DATA_VALUE` (bigint), `M_FLAG`, `Q_FLAG`,
   `S_FLAG`, `OBS_TIME` (all text), plus `ELEMENT` and `YEAR` from the path.
 - **Size (run):** 2025 has 36,355,786 rows in 127 files and 117 MB, with 66 elements. Recent years
@@ -384,7 +388,9 @@ Host-run DuckDB 2.0.1 with a 3 GB memory limit and 6 threads, 2025 from a local 
   ADBC driver manifest into a git-ignored directory. `ADBC_DRIVER_PATH` points there for every
   dbt invocation, including the ones Dagster starts.
 - **Version guard:** a check that fails fast when the DuckDB version dbt reports
-  (`select version()`) differs from the Python package's version.
+  (`select version()`) differs from the Python package's version. (As built, the guard reads the
+  version of the library the manifest names, before dbt starts; an integration test runs
+  `select version()` through dbt.)
 - **Namespaces:** `raw`, `staging`, `marts`. `generate_schema_name` is copied from
   `weather-pipeline` so the names are used as written.
 
@@ -398,6 +404,9 @@ NOAA states ──────sync─▶ raw.ghcn_states ───┘           
         (Python, DuckDB)                        (dbt incremental merges)
 ```
 
+(As built, the element list also flows through RAW: `reference/ghcn_elements.csv` ─sync─▶
+`raw.ghcn_elements` ─▶ `stg_ghcn__elements` ─▶ `dim_element`. Section 17, R19.)
+
 ### 8.1 RAW
 
 Written only by Python. Values are stored as NOAA publishes them; RAW adds three columns.
@@ -407,6 +416,8 @@ Written only by Python. Values are stored as NOAA publishes them; RAW adds three
   `obs_time` (text), and the three columns below.
 - **`raw.ghcn_stations`**, key `station_id`: the nine fields of the stations file.
 - **`raw.ghcn_countries`** and **`raw.ghcn_states`**, key `code`: code and name.
+- **`raw.ghcn_elements`** (added during the build, R19), key `element`: element, description,
+  unit and scale, from the committed `reference/ghcn_elements.csv`.
 - **Added to every RAW table:**
   - `_loaded_at`: when the row was first written.
   - `_updated_at`: when the row last changed: written, changed, marked deleted, or restored.
@@ -455,6 +466,7 @@ the models downstream can see a deletion as a change.
   The value stays in NOAA's units.
 - **`stg_ghcn__stations`**: typed coordinates, elevation with -999.9 as null, trimmed names,
   `country_code` taken from the station ID, joined to the country and state names, `is_deleted`.
+- **`stg_ghcn__elements`** (added during the build, R19): the element list with `is_deleted`.
 
 ### 8.4 MARTS
 
@@ -462,7 +474,8 @@ No deleted rows and no rows that failed NOAA's quality check.
 
 - **`dim_station`:** one row per live station, with country and state names.
 - **`dim_element`:** element code, description, unit and scale, for the elements the marts use
-  and the other common ones. Hand-written from NOAA's readme.
+  and the other common ones. Hand-written from NOAA's readme. (As built, it reads
+  `stg_ghcn__elements`, not a seed: R19.)
 - **`fct_daily_weather`:** one row per station and day: `tmax_c`, `tmin_c`, `prcp_mm`, `snow_mm`,
   `snwd_mm`, converted to natural units. A row exists when at least one of the five has a valid
   observation that day.
@@ -490,12 +503,15 @@ No deleted rows and no rows that failed NOAA's quality check.
 4. **The first build of a model is a plain create and insert**, which is fast. Merging is about
    nine times slower per row, so after a large backfill the dbt models are rebuilt with
    `--full-refresh`. The README documents this. A full refresh is one statement per model and is
-   proven at the default scale only.
+   proven at the default scale only. (As built, it ran only on the test fixture; dbt inserts into
+   a new table and swaps it in by renaming. Section 17.)
 5. **`env_var`, not `var`,** for anything `dbt_project.yml` must vary. `persist_docs` and `grants`
    stay off.
 6. **Tests:** `unique` and `not_null` on every key (a single key column is derived where the key
    is composite), `relationships` from the facts to `dim_station`, `accepted_values` where the
    set is closed, and the `is_between` test copied from `weather-pipeline` for physical ranges.
+   (As built, `stg_ghcn__observations` has `not_null` on its three key columns and no `unique`
+   test; the plan left it out. Section 17.)
 
 ### 8.6 One writer at a time
 
@@ -516,12 +532,14 @@ and skips Dagster's run queue:
 
 - **Assets:**
   - `raw/ghcn_daily`, one partition per calendar year from 1750 through the current year.
-  - `raw/ghcn_stations`, `raw/ghcn_countries`, `raw/ghcn_states`, unpartitioned.
+  - `raw/ghcn_stations`, `raw/ghcn_countries`, `raw/ghcn_states`, unpartitioned (and, as built,
+    `raw/ghcn_elements`: R19).
   - Every dbt model, keyed `[schema, name]`, with the dbt sources resolving to the `raw/...` keys
     so the lineage is continuous.
 - **Daily refresh:** at 12:00 UTC (configurable), sync the current and the previous year and the
   reference tables, then build the dbt models once. Older years change only when someone
-  backfills them.
+  backfills them. (As built: two schedules on one cron in `defs/automation.py`, and dbt follows
+  through the automation sensor, which can split the build into two runs. Section 17.)
 - **Backfill:** one command loads any range of years into RAW, including the full history. The
   dbt models are only promised to build over the default years (success criterion 8).
 - **Checks:** dbt tests appear as asset checks. Each RAW sync also checks that the scope's live
@@ -537,18 +555,22 @@ and skips Dagster's run queue:
   - The schedules fire only while it is up.
   - A missed day needs no backfill: every sync covers a whole year, so the next run catches up.
   - The documented commands (load, backfill, compaction, full refresh) work with or without
-    `dg dev` running; the writer lock keeps them from overlapping.
+    `dg dev` running; the writer lock keeps them from overlapping. (Not tried with `dg dev`
+    running: both would then use `.dagster_home`'s storage at once.)
   - Running Dagster as an always-on service is on the postponed list.
 
 ## 10. Table maintenance
 
 - **Compaction** runs on a schedule (weekly by default) and on demand. For each table it calls
   `iceberg_rewrite_data_files` when the table has more small files or delete files than a
-  threshold, and records what it rewrote.
+  threshold, and records what it rewrote. (As built, it counts only the files a rewrite can
+  reach, and rewrites a table once when it holds files of an older partition spec: R27, R30 to
+  R32 in section 17.)
 - **Why a threshold:** every compaction leaves the replaced files behind, and nothing frees them
   (section 6.8). Compaction is kept rare on purpose.
 - **Not in the first version:** snapshot expiry and orphan-file cleanup. The README states that
-  storage grows and by roughly how much.
+  storage grows and by roughly how much. (DuckDB 2.0.1 turned out to have
+  `iceberg_expire_snapshots`; it removes snapshots but deletes no file. Section 17.)
 
 ## 11. Error handling
 
@@ -641,15 +663,16 @@ columns beyond those named here; thresholds and their defaults where a default i
 |---|---|
 | One `MERGE` with several `WHEN MATCHED` branches on Iceberg | Works, one snapshot. The sync applies its change set this way. |
 | Computing a year's change set as a plain join | 15 to 17 s for 36.4M rows. Applying 195,632 changes took 1.7 s, so a changed year costs about 18 s, not the 42 s of a single `MERGE`. |
-| `dbt seed` into the Iceberg catalog | Works, and a second seed keeps the table. `dim_element` comes from a seed. |
+| `dbt seed` into the Iceberg catalog | Works, and a second seed keeps the table. `dim_element` comes from a seed. (No longer true: a seed is rewritten on every build, so the element list became a RAW table. Section 17, R19.) |
 | `env_var` inside `catalogs.yml` | Works. Tests select their own warehouse this way. |
-| Partitioning a dbt-built table | A `post_hook` running `alter table {{ this }} set partitioned by (year(obs_date))` works and is safe to repeat. Files from the first build stay unpartitioned; later writes are partitioned. |
+| Partitioning a dbt-built table | A `post_hook` running `alter table {{ this }} set partitioned by (year(obs_date))` works and is safe to repeat. Files from the first build stay unpartitioned; later writes are partitioned. (Compaction could never reach the merge deletes against those files, so `make compact` rewrites such a table once into the default spec. Section 17, R32.) |
 | `remote-signing-enabled: false` | Works. The table config then carries vended credentials and no signer settings. |
 | Setup twice | A second bootstrap call returns 400. `GET /management/v1/info` reports `bootstrapped`, and `GET /management/v1/warehouse` lists warehouses, so the setup service checks first. Deleting an empty warehouse returns 204. |
 | dbt's file sizes on DuckDB 2.0.1 | The 36M-row table came out as one 103 MB file. The small files were a 1.5.4 effect. |
 | dbt's cross-database macros on DuckDB's official library | `datediff`, `date_trunc`, `dateadd`, `concat` and `safe_cast` work. |
 
-**Still open, each with a fallback** (the plan settles them in the task that needs them):
+**Still open, each with a fallback** (the plan settles them in the task that needs them; section 17
+says how each was settled):
 
 | Open point | If it does not work |
 |---|---|
@@ -661,3 +684,119 @@ columns beyond those named here; thresholds and their defaults where a default i
 
 Everything in [postponed work](../../postponed.md), plus: deployment beyond one machine, any
 change to `weather-pipeline`, and keeping the spike.
+
+## 17. Changes during the build
+
+Written on 2026-12-02, at the end of the build. One line per change: what changed, why, and the
+commit that made it. R1 to R33 are the numbers of the rulings in the build's working notes,
+which are not part of the repository. Rulings that only fixed tests, process or wording are left
+out. Numbers come from [docs/measurements.md](../../measurements.md).
+
+**Services and setup**
+
+- **R2** (3a488b6): SeaweedFS's IAM file holds the key pair and the STS signing key, so Compose
+  renders it from `.env` as an inline `configs` entry. No secret file exists in the repository.
+- **R3, then 3efabc6:** `make up` waits for the three long-running services, then runs the setup
+  job in the foreground with `docker compose run`. `up --wait` fails on one-shot services, and
+  `compose wait` raced with a setup job that had already exited.
+- **R7** (abd26ed): the CI unit job also downloads the DuckDB library and writes the driver
+  manifest, because the unit tests parse the dbt project and dbt always runs with the manifest.
+
+**RAW and the sync**
+
+- **R16** (aeee63f): the sync's `MERGE` names its insert columns, so it keeps working after a
+  column is added to a RAW table.
+- **R18** (aeee63f): the sync validates the source before it creates the table, so a bad first
+  sync creates nothing (section 8.2, step 1; the plan had the order reversed).
+- **R19** (9680456): the element list is a RAW table, `raw.ghcn_elements`, synced from the
+  committed `reference/ghcn_elements.csv` and staged by `stg_ghcn__elements`, instead of a dbt
+  seed. dbt rewrote the seed on every build, so an unchanged build wrote snapshots: the anti-goal
+  "a daily run that rewrites data that did not change" outranked section 15's seed.
+- **R23** (f2ebc2e): a run over several years records each year's own numbers as that year's
+  metadata. The two RAW checks run once per run and pass only if every year passes, with
+  per-year detail; partitioned asset checks are a preview feature in Dagster 1.13.31.
+- **R24** (f2ebc2e): only "no files found" and unreadable files are a `SourceError`. HTTP and
+  connection errors propagate, so the asset's retry policy retries them (section 9).
+- **R25** (f2ebc2e): each sync records the source's file count and bytes (section 9; the plan
+  had left them out).
+- **R26** (f2ebc2e): the current UTC year is skipped with a warning while NOAA has no files for
+  it, and the schedule's range stops at the last year the code location knows. Otherwise the run
+  on 1 January fails.
+- **R29** (79bea35): `make backfill-all` is the one command for the full history. NOAA has no
+  files for 1751 to 1762, and a range over a past year without files fails by design, so the
+  command lists the years NOAA publishes and launches one run per range of consecutive years.
+- **Task 13** (bb47d95, 62bc549): the full history went into a second warehouse,
+  `lakehouse_full`, not the main one. dbt reads all of RAW, and STAGING and MARTS are promised for
+  the default years only (criterion 8). No year broke the key or scope rules, so R13 (skip such
+  years) was never needed.
+
+**dbt**
+
+- **R11** (108a519): `fct_daily_weather` writes a tombstone only for a station-day it holds, so a
+  build after a deletion-only change writes nothing the second time.
+- **R20** (71dd095): dbt runs with `TZ=UTC`. dbt-oss 2.0.11 stores `TIMESTAMPTZ` columns as
+  `TIMESTAMP`, converted in the session's zone, which is the process's zone; DuckDB's `TimeZone`
+  setting in `profiles.yml` did not change that. In the host's zone (Europe/London), the
+  watermarks would shift with daylight saving time.
+- **R22** (54b29c0): the difference marts compare their result with the mart's live rows only
+  (`where not _is_deleted`). The merge and the tombstone delete are two commits, and a run that
+  dies between them must not make the next run delete a live row.
+- **R28** (e5815e9): `LAKEHOUSE_THREADS` defaults to 4, not the plan's 6, and is passed to dbt's
+  DuckDB, which otherwise took one thread per core (16). At 3GB, 6 threads ran
+  `fct_daily_weather`'s `unique` test out of memory in 3 of 4 runs; 4 threads passed 4 of 4.
+- **The plan, not a ruling:** `stg_ghcn__observations` has `not_null` on its three key columns
+  and no `unique` test (section 8.5, rule 6). Duplicate keys are stopped earlier: the sync rejects
+  them in the source, and a RAW check looks for them after every sync.
+
+**Dagster**
+
+- **R10, R12** (abd26ed): the dbt asset takes the writer lock once and starts dbt through
+  `DbtCliResource`, with the venv's `dbt` and with `dbt_env` applied to `os.environ` around each
+  call (the resource has no `env` parameter). It does not use `run_dbt`, which takes the lock
+  itself: the lock is not reentrant.
+- **Task 10** (abd26ed): the daily refresh is two schedules on one cron, `daily_refresh` (the
+  two years) and `daily_reference_refresh` (the four reference tables). Dagster's scheduler
+  launches a schedule's own job only and ignores a `RunRequest`'s `job_name`; a probe showed it.
+  dbt follows through the automation sensor.
+
+**Maintenance**
+
+- **R27** (4a33700): the small-file threshold counts only small files that share a partition
+  with another small file. With one file per year, the full history would otherwise cross it
+  every week with nothing to merge.
+- **R30, R31** (e8c386e): DuckDB 2.0.1's `iceberg_rewrite_data_files` chooses files by size only
+  and never rewrites a lone file, so the delete files beside a lone file cannot be applied. The
+  check counts only delete files that a rewrite can reach, judged with the rewrite's own size band
+  (75% to 180% of the 512 MiB target), and the report counts delete files after the rewrite.
+- **R32** (f34e52c): a table with data files of an older partition spec (a dbt first build,
+  written before its post-hook partitions the table) is rewritten once, every file, into the
+  default spec; otherwise its merge deletes could never be compacted. On the default years this
+  added 847,142,452 bytes, and the replaced files stay.
+
+**Facts that turned out different**
+
+- NOAA had files for 265 years on 2026-12-02: 1750, and 1763 to 2026. 14,177 files,
+  9,459,945,082 bytes (section 6.2 counted 14,292 files and 9.6 GB on 2026-11-30).
+- SeaweedFS used up to 2.0 GiB in the default load and 2,385 MiB in the full-history load
+  (3.3 GiB right after it), more than the spike's 0.5 to 1.2 GiB (section 4.2).
+- DuckDB 2.0.1's iceberg extension has `iceberg_expire_snapshots`. In a throwaway warehouse it
+  removed old snapshots from the table's metadata and deleted no file, not even the files that
+  only those snapshots referenced. Storage is still never reclaimed (section 10;
+  [postponed work](../../postponed.md) has the details).
+- Dropping a table deletes no file either: the 1,165,213,657 bytes of the first, failed default
+  load's dropped tables are still in the bucket.
+- `make full-refresh` (`dbt build --full-refresh`) ran only on the test fixture, on 2026-12-02,
+  not on the default years. dbt inserts into `<model>__dbt_tmp`, renames the live table away,
+  renames the new one into place and drops the old one: the model's snapshot history starts
+  again, its old files stay, and its new file is in partition spec 0 again.
+- Vended tokens are valid for one hour from when they are issued, but the catalog reuses them: a
+  load at 07:16 UTC got a token issued at 06:49:46 UTC. A run can start with much less than the
+  hour of section 7.2.
+
+**Section 15's open points, as settled**
+
+- The daily refresh of two years followed by dbt: two schedules and the automation sensor
+  (above).
+- `seaweedfs.localhost` on a GitHub Actions runner: it resolves (to `::1`) with no hosts entry.
+- The physical ranges and the `relationships` tests passed on real 2024 to 2026 data without a
+  change.

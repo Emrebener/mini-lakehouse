@@ -24,8 +24,13 @@ DAILY_CRON = "0 12 * * *"  # UTC
 # so that guard is removed. Each dbt asset still waits while a run for one of its own parents is
 # queued or running. A sensor tick that falls between the two RAW runs therefore splits the
 # build in two: the observation models first, the station and element models after.
+# `eager()` ignores blocking checks, so the last term holds back a model whose RAW parent failed
+# a check in its latest run. It looks at RAW parents only: dagster-dbt makes every error-severity
+# dbt test a blocking check too, and `dbt build` already skips what follows a failed test.
 DBT_AFTER_UPSTREAM = dg.AutomationCondition.eager().without(
     ~dg.AutomationCondition.any_deps_missing()
+) & dg.AutomationCondition.all_deps_blocking_checks_passed().allow(
+    dg.AssetSelection.groups("ingestion")
 )
 
 raw_daily_job = dg.define_asset_job("raw_daily_job", selection=[raw_ghcn_daily])

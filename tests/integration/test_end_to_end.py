@@ -6,6 +6,7 @@ import dagster as dg
 import pytest
 
 from mini_lakehouse.dbt_project import dbt_resource
+from mini_lakehouse.defs import ingestion
 from mini_lakehouse.defs.dbt import lakehouse_dbt_assets
 from mini_lakehouse.defs.ingestion import (
     raw_ghcn_countries,
@@ -16,7 +17,7 @@ from mini_lakehouse.defs.ingestion import (
 )
 from mini_lakehouse.defs.resources import GhcnSourceResource, LakehouseResource
 from mini_lakehouse.lakehouse import connect
-from tests.support.ghcn_fixture import CHANGED_2025, make_source, write_year
+from tests.support.ghcn_fixture import BASE, CHANGED_2025, make_source, write_year
 
 pytestmark = pytest.mark.integration
 
@@ -128,3 +129,32 @@ def test_a_bad_year_fails_without_retries(lake, test_settings, tmp_path):
     assert dg.DagsterEventType.STEP_UP_FOR_RETRY not in events
     [failure] = [e for e in result.all_events if e.event_type == dg.DagsterEventType.STEP_FAILURE]
     assert "year 1999" in failure.step_failure_data.error.message
+
+
+def test_a_failed_raw_check_fails_the_run_without_retries(
+    lake, test_settings, tmp_path, monkeypatch
+):
+    # The checks are blocking, so `dg launch` exits non-zero and `make load` stops before dbt.
+    # The sync has committed by then: the rows stay, for someone to look at.
+    real_count = ingestion.count_live_rows
+    monkeypatch.setattr(
+        ingestion,
+        "count_live_rows",
+        lambda con, spec, scope: (real_count(con, spec, scope)[0], 1),  # one duplicated key
+    )
+    resources = lakehouse_resources(test_settings, make_source(tmp_path))
+    result = dg.materialize(
+        [raw_ghcn_daily], resources=resources, partition_key="2025", raise_on_error=False
+    )
+    assert not result.success
+    assert {e.check_name: e.passed for e in result.get_asset_check_evaluations()} == {
+        "live_rows_match_source": True,
+        "no_duplicate_live_keys": False,
+    }
+    events = {e.event_type for e in result.all_events}
+    assert dg.DagsterEventType.STEP_UP_FOR_RETRY not in events
+    [failure] = [e for e in result.all_events if e.event_type == dg.DagsterEventType.STEP_FAILURE]
+    assert "blocking asset check failed" in failure.step_failure_data.error.message
+    assert connect(test_settings).execute(
+        "SELECT count(*) FROM lake.raw.ghcn_daily"
+    ).fetchone() == (len(BASE[2025]),)

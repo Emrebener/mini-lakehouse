@@ -137,7 +137,9 @@ breaks lineage and `tests/unit/test_definitions.py`.
 
 **Dagster.**
 
-- `definitions.py` loads everything under `defs/`: `ingestion.py` (RAW assets and their two checks),
+- `definitions.py` loads everything under `defs/`: `ingestion.py` (RAW assets and their two
+  blocking checks: a failure fails the run after the sync commits, and `DBT_AFTER_UPSTREAM` holds
+  back the dbt models whose RAW parent failed),
   `dbt.py`, `automation.py`, `maintenance.py`, `resources.py`.
 - `raw/ghcn_daily` has one partition per year from 1750 (`YEARS`, fixed when the code loads) and
   `BackfillPolicy.single_run()`: a range is one run that syncs year by year, one commit each.

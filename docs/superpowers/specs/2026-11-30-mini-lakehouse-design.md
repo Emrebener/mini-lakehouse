@@ -551,7 +551,8 @@ and skips Dagster's run queue:
   files fails, so `make backfill YEARS=1750...2026` stops at 1751. `make backfill-all` launches one
   run per range of published years: R29 in section 17.)
 - **Checks:** dbt tests appear as asset checks. Each RAW sync also checks that the scope's live
-  row count equals the source's row count and that no live key is duplicated.
+  row count equals the source's row count and that no live key is duplicated. (As built,
+  both are blocking checks: section 17, M2.)
 - **Run metadata:** every sync records its counts, the source's file count and size, and the
   snapshot ID.
 - **Concurrency:** one writer at a time (section 8.6).
@@ -773,7 +774,10 @@ out. Numbers come from [docs/measurements.md](../../measurements.md).
   `fct_daily_weather`'s `unique` test out of memory in 3 of 4 runs; 4 threads passed 4 of 4.
 - **The plan, not a ruling:** `stg_ghcn__observations` has `not_null` on its three key columns
   and no `unique` test (section 8.5, rule 6). Duplicate keys are stopped earlier: the sync rejects
-  them in the source, and a RAW check looks for them after every sync.
+  them in the source, and a RAW check looks for them after every sync. That check, like the
+  other RAW check, is blocking (M2, final review): a failure fails the run after the sync has
+  committed, so `make load` stops before dbt and the automation sensor holds back the models
+  that read the table. Before, a failed check was only shown in the UI.
 
 **Dagster**
 

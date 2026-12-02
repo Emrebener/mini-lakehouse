@@ -169,9 +169,10 @@ updates and deletes between two dates.
 - **A `unique` test on `stg_ghcn__observations`' key.** It has `not_null` on its three key
   columns and no `unique` test (the design spec, section 8.5, asks for one; the plan left it
   out). Duplicate keys are stopped earlier: the sync rejects them in the source, and the RAW check
-  `no_duplicate_live_keys` runs after every sync. Such a test would group all 104 million keys;
-  the 35-million-key test on `fct_daily_weather` already set the memory floor (reasoning, not
-  measured).
+  `no_duplicate_live_keys` runs after every sync. It is a blocking check: a failure fails the
+  run (the sync's commit stays), so `make load` stops before dbt. Such a test would group all
+  104 million keys; the 35-million-key test on `fct_daily_weather` already set the memory floor
+  (reasoning, not measured).
 - **Per-year asset checks.** The two RAW checks run once per run and pass only if every year in
   it passes, with per-year detail in their metadata. Partitioned asset checks are a preview
   feature in Dagster 1.13.31.

@@ -67,17 +67,22 @@ def _asset_key(spec: TableSpec) -> list[str]:
 
 
 def _check_specs(spec: TableSpec) -> list[dg.AssetCheckSpec]:
+    """Both checks are blocking: a failed one fails the run once the sync has committed, so
+    `make load` stops before dbt, and the automation sensor holds back the models that read the
+    table (DBT_AFTER_UPSTREAM). The rows stay written; the failure says to look at them."""
     key = _asset_key(spec)
     return [
         dg.AssetCheckSpec(
             LIVE_ROWS_MATCH_SOURCE,
             asset=key,
             description="After the sync, each synced scope has as many live rows as its source.",
+            blocking=True,
         ),
         dg.AssetCheckSpec(
             NO_DUPLICATE_LIVE_KEYS,
             asset=key,
             description="No key appears on more than one live row in any synced scope.",
+            blocking=True,
         ),
     ]
 

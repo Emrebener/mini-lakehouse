@@ -97,13 +97,27 @@ def test_daily_refresh_requests_two_years_and_the_reference_tables():
         assert (schedule.cron_schedule, schedule.execution_timezone) == ("0 12 * * *", "UTC")
 
 
-def test_a_raw_refresh_requests_every_dbt_asset():
-    """The automation sensor's view of the 12:00 refresh, with most years never loaded."""
+def test_every_raw_check_is_blocking():
+    # A failed RAW check fails the run, so `make load` stops before dbt (dg launch exits non-zero).
+    graph = load_definitions().resolve_asset_graph()
+    checks = [c for c in graph.asset_check_keys if c.asset_key in (DAILY, *REFERENCE)]
+    assert len(checks) == 10
+    assert all(graph.get_check_spec(c).blocking for c in checks)
+
+
+def automation_after_a_refresh(raw_checks_pass: bool) -> set[dg.AssetKey]:
+    """The automation sensor's view of the 12:00 refresh, with most years never loaded: the dbt
+    assets it requests once both RAW runs have reported their checks."""
     defs = load_definitions()
     instance = dg.DagsterInstance.ephemeral()
 
-    def materialized(key, partition=None):
+    def materialized(key, partition=None, passed=True):
         instance.report_runless_asset_event(dg.AssetMaterialization(key, partition=partition))
+        if key in (DAILY, *REFERENCE):
+            for name in ("live_rows_match_source", "no_duplicate_live_keys"):
+                instance.report_runless_asset_event(
+                    dg.AssetCheckEvaluation(key, name, passed=passed, blocking=True)
+                )
 
     def evaluate(minute, cursor=None):
         return dg.evaluate_automation_conditions(
@@ -121,14 +135,27 @@ def test_a_raw_refresh_requests_every_dbt_asset():
     assert before.total_requested == 0
 
     for year in ("2025", "2026"):
-        materialized(DAILY, year)
+        materialized(DAILY, year, passed=raw_checks_pass)
     for key in REFERENCE:
         materialized(key)
     after = evaluate(5, before.cursor)
+    return {k for k in lakehouse_dbt_assets.keys if after.get_num_requested(k)}
+
+
+def test_a_raw_refresh_requests_every_dbt_asset():
     # Every dbt model reads RAW, directly or through another model.
-    assert {k for k in lakehouse_dbt_assets.keys if after.get_num_requested(k)} == set(
-        lakehouse_dbt_assets.keys
-    )
+    assert automation_after_a_refresh(raw_checks_pass=True) == set(lakehouse_dbt_assets.keys)
+
+
+def test_a_failed_raw_check_holds_back_the_models_that_read_it():
+    requested = automation_after_a_refresh(raw_checks_pass=False)
+    # The station and element models read only the reference tables, whose checks passed.
+    assert {k.to_user_string() for k in requested} == {
+        "staging/stg_ghcn__stations",
+        "staging/stg_ghcn__elements",
+        "marts/dim_station",
+        "marts/dim_element",
+    }
 
 
 def test_dbt_runs_the_venv_dbt_with_dbt_env():

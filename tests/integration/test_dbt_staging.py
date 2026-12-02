@@ -40,10 +40,14 @@ def test_changes_and_deletions_arrive(lake, src, test_settings, tmp_path):
     write_year(tmp_path, 2025, CHANGED_2025)
     sync_year(lake, src, 2025)
     build(test_settings, "staging")
-    rows = connect(test_settings).execute(
-        f"SELECT station_id, element, value, is_deleted FROM {OBS} "
-        "WHERE year(obs_date) = 2025 ORDER BY ALL"
-    ).fetchall()
+    rows = (
+        connect(test_settings)
+        .execute(
+            f"SELECT station_id, element, value, is_deleted FROM {OBS} "
+            "WHERE year(obs_date) = 2025 ORDER BY ALL"
+        )
+        .fetchall()
+    )
     assert rows == [
         ("ACW00011604", "TMAX", 305, False),
         ("ACW00011604", "TMIN", 210, False),

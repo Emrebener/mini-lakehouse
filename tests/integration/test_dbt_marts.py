@@ -135,6 +135,42 @@ def test_marts_follow_changes_and_deletions(lake, src, test_settings, tmp_path):
     assert_no_tombstones(c)
 
 
+def test_a_value_that_newly_fails_the_quality_check_leaves_the_marts(
+    lake, src, test_settings, tmp_path
+):
+    """NOAA's real 2026-12-01 change in miniature (docs/measurements.md): an increment flags one
+    value of a station-day that keeps its other values. Here A's 2024-01-01 TMIN gets flag G, and
+    nothing else in 2024 changes."""
+    load_raw(lake, src)
+    build(test_settings, "staging", "marts")
+    before = sequence_numbers(test_settings)
+    flagged = [
+        (s, d, e, v, "G") if (s, d, e) == (A, "20240101", "TMIN") else (s, d, e, v, q)
+        for s, d, e, v, q in BASE[2024]
+    ]
+    write_year(tmp_path, 2024, flagged)
+    changes = sync_year(lake, src, 2024)
+    assert (changes.inserted, changes.updated, changes.deleted) == (0, 1, 0)
+    build(test_settings, "staging", "marts")
+    c = connect(test_settings)
+    assert c.execute(
+        "SELECT quality_flag, passed_quality_check, is_deleted FROM lake.staging.stg_ghcn__observations "
+        f"WHERE station_id = '{A}' AND obs_date = DATE '2024-01-01' AND element = 'TMIN'"
+    ).fetchone() == ("G", False, False)
+    # The station-day keeps its row: only its minimum temperature is gone.
+    assert [r for r in daily(c) if r[:2] == (A, date(2024, 1, 1))] == rows_approx(
+        [(A, date(2024, 1, 1), 28.9, None, 1.2, None)]
+    )
+    month = c.execute(
+        f"SELECT avg_tmax_c, avg_tmin_c, total_prcp_mm, days_with_tmax, days_with_tmin "
+        f"FROM {MONTH} WHERE station_id = '{A}' AND month_start = DATE '2024-01-01'"
+    ).fetchone()
+    assert month == approx((29.0, None, 1.2, 2, 0))
+    # One row rewritten in each fact, none in the dimensions.
+    assert rows_written_since(c, before) == {STATION: 0, ELEMENT: 0, DAILY: 1, MONTH: 1}
+    assert_no_tombstones(c)
+
+
 def test_a_withdrawn_station_leaves_the_dimension(lake, src, test_settings, tmp_path):
     load_raw(lake, src)
     build(test_settings, "staging", "marts")

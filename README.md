@@ -46,9 +46,10 @@ what changed while it was built.
 │          └─▶ dbt-oss 2.0.11, DuckDB 2.0.1 ─▶ STAGING,    │◀──────────┤ state in Postgres 17         │
 │                                              MARTS       │ table and │ holds the only storage key   │
 │   every writer holds the lock file .lakehouse.lock       │ temporary └──────────────┬───────────────┘
-└────────────────────────────┬─────────────────────────────┘ credentials              │ STS: temporary
-                             │ S3, with the temporary credentials                     │ credentials, one
-                             ▼                                                        ▼ table's folder each
+└────────────────────────────┬─────────────────────────────┘ credentials              │ with its own key:
+                             │ S3, with the temporary credentials: data files,        │ STS for temporary
+                             │ delete files and manifests, one table's folder each    │ credentials, and each
+                             ▼                                                        ▼ commit's metadata file
           ┌───────────────────────────────────────────────────────────────────────────────────┐
           │ SeaweedFS 4.36: S3 and STS on 127.0.0.1:8333, bucket "lakehouse"                  │
           │ Parquet data and delete files, Iceberg metadata                                   │
@@ -130,9 +131,10 @@ compared with the same files on 2026-12-02, using the sync's own change-set code
 | USW00023271 | 2025-06-01 | SNOW | 0 mm | gone |
 
 **What the daily refresh does with it.** The main warehouse was loaded from the files of
-2026-12-02, so it holds the end state below, but it never applied this change as an increment. The
-fixture that the tests use has the same kinds of change: a corrected value, two withdrawn rows of
-one station-day, and one new row. Each step names the test that runs it.
+2026-12-02, so it holds the end state below, but it never applied this change as an increment.
+The tests run both kinds of change on the fixture as increments: a value that newly fails the
+quality check while its station-day keeps the other values, and two withdrawn rows that were a
+station-day's only ones. Each step names the test that runs it.
 
 1. **The sync writes RAW.** It validates the year's source first: the files exist, every key
    column is present and not null, the keys are unique, and every date falls in 2025. Then it
@@ -146,19 +148,23 @@ one station-day, and one new row. Each step names the test that runs it.
 2. **`stg_ghcn__observations`** reads the RAW rows whose `_updated_at` is newer than its own
    newest: these three. It merges them. The TMAX row now has `passed_quality_check` false, and
    the PRCP and SNOW rows have `is_deleted` true.
-   Test: `tests/integration/test_dbt_staging.py::test_changes_and_deletions_arrive`.
+   Tests: `tests/integration/test_dbt_marts.py::test_a_value_that_newly_fails_the_quality_check_leaves_the_marts`
+   (the flag) and `tests/integration/test_dbt_staging.py::test_changes_and_deletions_arrive` (the
+   withdrawn rows).
 3. **`fct_daily_weather`** finds the station-days touched since its own watermark, two here, and
    recomputes each one from all its observations. USR0000ABNT on 2025-12-19 keeps its row, with
    `tmax_c` now NULL and `tmin_c` -26.1. USW00023271 on 2025-06-01 has no valid observation left.
    dbt's merge cannot delete, so the model writes that row with `_is_deleted` true, and a post-hook
    deletes it.
-   Test: `tests/integration/test_dbt_marts.py::test_marts_follow_changes_and_deletions`, which also
-   counts the rows each mart wrote.
+   Tests: `test_dbt_marts.py::test_a_value_that_newly_fails_the_quality_check_leaves_the_marts`
+   (a row kept with one value gone) and `::test_marts_follow_changes_and_deletions` (a station-day
+   deleted). Both also count the rows each mart wrote.
 4. **`fct_station_month`** recomputes every station-month from the daily fact and writes only the
    rows that differ. December 2025 of USR0000ABNT: `avg_tmax_c` goes from -7.483 (rounded) to
    -6.975, and `days_with_tmax` from 29 to 28. June 2025 of USW00023271 had no other day, so it is
-   deleted the same way. Same test.
-5. **`dim_station` and `dim_element`** find no difference and write nothing. Same test.
+   deleted the same way. Same two tests: one month with a day's value gone (`days_with_tmin` 0,
+   `avg_tmin_c` NULL), one month deleted.
+5. **`dim_station` and `dim_element`** find no difference and write nothing. Same two tests.
 6. **The next run** with nothing new writes nothing at all.
    Tests: `test_sync.py::test_unchanged_source_writes_nothing`,
    `test_dbt_marts.py::test_second_build_without_changes_writes_no_rows` and
@@ -171,14 +177,20 @@ The table as it was before a change stays readable by snapshot ID
 ## Access model
 
 - **Only Lakekeeper holds a long-lived storage key,** besides SeaweedFS itself: the warehouse's
-  storage credential, which `scripts/lakekeeper_setup.sh` registers once from `.env`.
+  storage credential, which `scripts/lakekeeper_setup.sh` registers once from `.env`. Lakekeeper
+  uses it to ask SeaweedFS's STS for credentials and to write each commit's metadata file (an
+  expiry, which writes no file from DuckDB's side, still added one:
+  [measurements](docs/measurements.md#checks-made-while-writing-the-docs)). The one other reader of
+  the key is the integration tests' helper `create_warehouse` (`tests/integration/conftest.py`),
+  which reads it from `.env` to register throwaway warehouses; exercise 0 in
+  [EXERCISES.md](EXERCISES.md) uses the same helper. No engine is given the key.
 - **DuckDB attaches with no storage settings at all,** in the sync (`lakehouse.connect`,
   `AUTHORIZATION_TYPE 'none'`) and in dbt (`dbt_project/catalogs.yml`, `VENDED_CREDENTIALS`).
   When it loads a table, Lakekeeper asks SeaweedFS's STS for temporary credentials and returns
   them with the table. Each token is valid for one hour from when it was issued (`tokenDuration`
   in `compose.yaml`). The catalog reuses tokens, though: on 2026-12-02, a table load at 07:16 UTC
   got a token issued at 06:49:46 UTC, with 33.7 minutes left
-  ([postponed work](docs/postponed.md#runs-that-outlast-their-storage-credentials)).
+  ([measurements](docs/measurements.md#vended-credentials)).
 - **Those credentials cover one table's folder.** Credentials vended for table A read A's file
   and can write into A's folder. Reading or writing table B's files is refused.
   Test: `tests/integration/test_lakehouse.py::test_credentials_are_scoped_to_one_table`.
@@ -235,7 +247,8 @@ Smaller decisions, each with a test:
 - **Compaction** leaves the files it replaces. The one-time rewrite added 847,142,452 bytes.
 - **Snapshots are never expired.** DuckDB 2.0.1 does have `iceberg_expire_snapshots`. In a
   throwaway warehouse, it removed old snapshots and deleted no file, not even the files that only
-  those snapshots used ([postponed work](docs/postponed.md#snapshot-expiry-and-orphan-file-cleanup)).
+  those snapshots used ([measurements](docs/measurements.md#snapshot-expiry);
+  [postponed work](docs/postponed.md#snapshot-expiry-and-orphan-file-cleanup)).
 - **Dropping a table or deleting a warehouse** leaves all its files in the bucket.
 - **How much a daily refresh adds** has not been measured. It writes only changed rows, and every
   commit adds metadata files.
@@ -282,7 +295,7 @@ Other limitations:
 | `make load` | Syncs 2024 to the current year and the four reference tables into RAW, then builds every dbt model |
 | `make backfill YEARS=1990...1999` | Syncs a range of years into RAW, in one run |
 | `make backfill-all` | Syncs every year NOAA publishes, one run per range of consecutive years. `ARGS=--dry-run` prints the plan. |
-| `make full-refresh` | Rebuilds every dbt model from scratch, for example after a large backfill: a first build is a plain insert, and merging is slow per row. dbt builds each model into a new table, swaps it in by renaming, and drops the old table: the model's snapshot history starts again, and the old files stay in the store. Run so far only on the test fixture, not on the default years. |
+| `make full-refresh` | Rebuilds every dbt model from scratch, for example after a large backfill: a first build is a plain insert, and merging is slow per row. dbt builds each model into a new table, swaps it in by renaming, and drops the old table: the model's snapshot history starts again, and the old files stay in the store. Run so far only on the test fixture, not on the default years ([measurements](docs/measurements.md#dbt-build---full-refresh-on-the-test-fixture)). |
 | `make compact` | Compacts the tables that need it. `ARGS=--all` compacts every maintained table. |
 | `make dev` | The Dagster UI, with the run history in `.dagster_home` |
 | `make lint` | `ruff check` and `ruff format --check` |
@@ -299,14 +312,16 @@ Other limitations:
   tests; the other starts the services and runs the integration tests, with
   `GHCN_SOURCE_ROOT=/nonexistent` so that a test reading the real source would fail.
 
-On 2026-12-02: 56 unit tests in 6 s, and 50 integration tests in 83 s, on the measured machine.
+On 2026-12-02: 56 unit tests in 5 s, and 51 integration tests in 87 s, on the measured machine
+([measurements](docs/measurements.md#the-test-suites)).
 
 ## Documents
 
 - [Design spec](docs/superpowers/specs/2026-11-30-mini-lakehouse-design.md): goals, alternatives,
   verified facts, and what changed during the build.
 - [Implementation plan](docs/superpowers/plans/2026-12-01-mini-lakehouse.md).
-- [Measurements](docs/measurements.md): every number above, with the machine and the commands.
+- [Measurements](docs/measurements.md): every number above except the spike's (those are in the
+  design spec, sections 4, 6.8 and 15), with the machine and the commands.
 - [Postponed work](docs/postponed.md): what the first version leaves out, and what is known.
 - [Exercises](EXERCISES.md): hands-on tasks on the finished lakehouse.
 

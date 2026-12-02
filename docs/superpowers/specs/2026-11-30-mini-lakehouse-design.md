@@ -49,7 +49,9 @@ and inspectable:
    time and size go into the README. STAGING and MARTS are built, tested and measured for the
    default years only; building them over the full history is postponed. (The command is
    `make backfill-all`, because NOAA has no files for 1751 to 1762; the history went into a
-   second warehouse. Section 17, R29.)
+   second warehouse. Section 17, R29. As of 2026-12-02 the command has run against NOAA only as a
+   dry run; the measured full history was the same two ranges launched by hand, and the command
+   ran end to end only on test data.)
 
 ## 2. Goals, non-goals and anti-goals
 
@@ -146,7 +148,7 @@ has not confirmed these individually, so check them while reading.
 | Change flow | Row-level merge | Section 4.3 | Emre |
 | Scope of the first version | The concepts in section 1 and the non-goals in section 2 | | Emre |
 | Anti-goals | Section 2 | To pin down what "defensible" means | Design |
-| Default data | 2024 to 2026; any other range is a backfill | About 100M rows; under a minute to load, estimated from the 2025 measurements | Emre |
+| Default data | 2024 to 2026; any other range is a backfill | About 100M rows; under a minute to load, estimated from the 2025 measurements (measured on 2026-12-02: 104,208,592 rows; `make load` took 3 min 16 s, of which RAW 1 min 19 s. Section 17.) | Emre |
 | Dashboard | Postponed | | Emre |
 | Full history | Proven for RAW only: loaded with one command and measured once. STAGING and MARTS are proven for the default years; the rest is postponed. | Everything measured so far is one year | Emre |
 | Repository hosting | A private GitHub repository `mini-lakehouse`, pushed to during the build so CI really runs. Emre makes it public when he chooses. | CI can only be proven by a real run | Emre |
@@ -495,7 +497,8 @@ No deleted rows and no rows that failed NOAA's quality check.
      `fct_station_month`) compute their full result and select only the rows that differ from
      what the model already holds. `fct_station_month` is one of these because the rows removed
      from `fct_daily_weather` leave no timestamp behind for a watermark to find. Recomputing it
-     costs one aggregation over the daily fact per run.
+     costs one aggregation over the daily fact per run. (As built, on 2026-12-02,
+     `stg_ghcn__elements` is a difference model too: R19.)
 3. **Deletions are applied to MARTS by a hook**, since dbt's merge cannot delete. After a run, a
    mart holds no row whose source rows are all deleted or failed: `fct_daily_weather` loses
    station-days with no valid observation left, and a difference model loses every row that is
@@ -541,14 +544,19 @@ and skips Dagster's run queue:
   backfills them. (As built: two schedules on one cron in `defs/automation.py`, and dbt follows
   through the automation sensor, which can split the build into two runs. Section 17.)
 - **Backfill:** one command loads any range of years into RAW, including the full history. The
-  dbt models are only promised to build over the default years (success criterion 8).
+  dbt models are only promised to build over the default years (success criterion 8). (As built,
+  on 2026-12-02: `make backfill YEARS=...` loads a range, but a range over a past year without
+  files fails, so `make backfill YEARS=1750...2026` stops at 1751. `make backfill-all` launches one
+  run per range of published years: R29 in section 17.)
 - **Checks:** dbt tests appear as asset checks. Each RAW sync also checks that the scope's live
   row count equals the source's row count and that no live key is duplicated.
 - **Run metadata:** every sync records its counts, the source's file count and size, and the
   snapshot ID.
 - **Concurrency:** one writer at a time (section 8.6).
 - **Retries:** network and service errors are retried with backoff. Validation and guard failures
-  are not, as a retry cannot fix them.
+  are not, as a retry cannot fix them. (As built, on 2026-12-02: only the RAW assets retry, three
+  times with exponential backoff from 10 s. The dbt asset has no retry policy, so a network error
+  during `dbt build` fails the run.)
 - **How Dagster runs day to day:** on demand, as in `weather-pipeline`. `dg dev` is started by
   hand with `DAGSTER_HOME` pointing at a versioned instance config in the repo. Nothing keeps it
   running or restarts it after a reboot.
@@ -725,6 +733,9 @@ out. Numbers come from [docs/measurements.md](../../measurements.md).
 - **R29** (79bea35): `make backfill-all` is the one command for the full history. NOAA has no
   files for 1751 to 1762, and a range over a past year without files fails by design, so the
   command lists the years NOAA publishes and launches one run per range of consecutive years.
+  Against NOAA it ran only as a dry run (it plans 1750 and 1763 to 2026); the measured full
+  history was those two ranges launched by hand, and the command ran end to end only on test
+  data (`tests/integration/test_backfill.py`).
 - **Task 13** (bb47d95, 62bc549): the full history went into a second warehouse,
   `lakehouse_full`, not the main one. dbt reads all of RAW, and STAGING and MARTS are promised for
   the default years only (criterion 8). No year broke the key or scope rules, so R13 (skip such

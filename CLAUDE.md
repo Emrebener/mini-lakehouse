@@ -49,9 +49,9 @@ uv run dg check defs       # the code location loads
 uv run python -m mini_lakehouse.dbt_runtime build --select stg_ghcn__stations   # dbt, done right
 ```
 
-`make load`, `make backfill` and `make dev` set `DAGSTER_HOME` to `.dagster_home`; run history lives
-there (git-ignored, except `dagster.yaml`). Warnings from inside `dagster`, `dagster_dbt` and
-`sqlglot` during the integration tests are expected.
+`make load`, `make backfill`, `make backfill-all` and `make dev` set `DAGSTER_HOME` to
+`.dagster_home`; run history lives there (git-ignored, except `dagster.yaml`). Warnings from inside
+`dagster`, `dagster_dbt` and `sqlglot` during the integration tests are expected.
 
 ## Architecture: the parts that span several files
 
@@ -113,7 +113,8 @@ their `_updated_at` stamps.
   build, so that build's file lands in partition spec 0. `make compact` rewrites such a table once,
   every file, into the default spec (R32).
 - `--full-refresh` inserts into `<model>__dbt_tmp`, renames the live table to `__dbt_backup`,
-  renames the new one into place and drops the backup (seen in `dbt_project/logs/dbt.log`). The
+  renames the new one into place and drops the backup (seen in `dbt_project/logs/dbt.log`, which
+  any dbt run creates; git-ignored, so absent on a fresh clone). The
   model's snapshot history starts again, its old files stay in the store, and the new file is in
   spec 0 again.
 - Adding a column to an incremental model fails the next plain build with a binder error ("does

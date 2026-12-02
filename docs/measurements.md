@@ -1,7 +1,9 @@
 # Measurements
 
 Numbers from real runs against NOAA's public bucket, taken on 2026-12-02 between 04:56 and
-07:08 UTC. Every number below comes from a command that was run; anything not measured says so.
+07:08 UTC, and from checks made on the stack until 07:49 UTC (the section "Checks made while
+writing the docs"). Every number below comes from a command that was run; anything not measured
+says so.
 NOAA republishes its yearly files daily at about 09:00 to 10:00 UTC; every run here finished
 before that.
 
@@ -449,6 +451,59 @@ lake.marts.fct_station_month: no compaction needed
   files stay in the store.
 - A second `make compact` reported "no compaction needed" for all four tables (0.69 s). A
   `dbt build` afterwards passed 32 of 32 nodes and wrote no snapshot.
+
+## Checks made while writing the docs
+
+Run on 2026-12-02 between 06:59 and 07:49 UTC, on the same machine, mostly in throwaway
+warehouses (`test_<8 hex>`, created with `create_warehouse` from `tests/integration/conftest.py`
+and deleted afterwards). None of them wrote to the main warehouse.
+
+### Vended credentials
+
+- **Lifetime:** the session token a table load returns is a JWT whose `exp` minus `iat` is
+  3,600 s (only these claims were decoded; the token was never printed). `tokenDuration` is `1h`
+  in `compose.yaml`.
+- **Reuse:** two separate `uv run python` processes, a few seconds apart at 07:16 UTC, loaded
+  `raw.ghcn_states` and `raw.ghcn_countries` from the main warehouse (read only). Both got the
+  tokens issued at 06:49:46 UTC (the same `jti`), with 33.7 minutes left.
+
+### Snapshot expiry
+
+A table `lake.p.t` with five snapshots: two inserts, an `UPDATE`, a `DELETE` (three data files and
+two delete files), then `iceberg_rewrite_data_files(..., rewrite_all => true)` (one data file).
+Files in the store were listed from SeaweedFS's filer (`weed shell`, `fs.tree` and `fs.du`), not
+from the catalog. Two runs.
+
+| Call | Result | Snapshots | Parquet files in the table's folder |
+|---|---|---|---|
+| `iceberg_expire_snapshots('lake.p.t', retain_last => 1)` | `(0, 5)` | 5 | 6 |
+| `... older_than => TIMESTAMP '2026-12-02 07:01:56', retain_last => 1` (UTC now) | `(4, 1)` | 1 | 6, the same files, also 60 s and 5 min later |
+
+- After the second call, `AT (VERSION => <oldest>)` failed with "Could not find snapshot with id
+  2432774225123492103"; the current rows were unchanged.
+- The folder's metadata files went from 22 to 23, and its size from 84,860 to 85,673 bytes. The
+  extension's expiry only commits a `remove-snapshots` update to the catalog and writes no file
+  (`expire_snapshots_operator.cpp` at the installed build, `f979b5b28a`), so the new file is the
+  metadata file that Lakekeeper wrote for the commit.
+- Why the first call removed nothing: without `older_than`, the cutoff is now minus the table
+  property `history.expire.max-snapshot-age-ms`, 5 days by default (`expire_snapshots_planner.cpp`).
+
+### `dbt build --full-refresh`, on the test fixture
+
+`uv run python -m mini_lakehouse.dbt_runtime build --full-refresh`, the command `make
+full-refresh` runs, in a throwaway warehouse loaded with the integration tests' fixture: 32 of 32
+nodes passed in 1.4 s. dbt's log (`dbt_project/logs/dbt.log`) shows, for `fct_daily_weather`: an
+insert into `fct_daily_weather__dbt_tmp`, a rename of the live table to
+`fct_daily_weather__dbt_backup`, a rename of the new table into place, the partitioning post-hook,
+and `drop table if exists ..._dbt_backup`. Afterwards the table had one snapshot (`append`), and
+its one data file was in partition spec 0. Not run on the default years.
+
+### The test suites
+
+`make test` and `make test-integration` before the last documentation commit, at 07:49 UTC:
+
+- unit: 56 passed in 5.11 s;
+- integration: 51 passed in 87.33 s, against the running services.
 
 ## Not measured
 

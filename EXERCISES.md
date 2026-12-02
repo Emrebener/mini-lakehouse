@@ -161,7 +161,8 @@ with writer_lock(settings):
 ```
 
 Read the old snapshot with `select * ... at (version => <id>)`. Then change the source again,
-sync 2025 with the override from exercise 2 (this change withdraws two of four rows), and build:
+sync 2025 with the override from exercise 2, and build. After exercise 3, 2025 has three live
+rows, and this change withdraws one of them, more than the guard's 5%:
 
 ```bash
 uv run python -c "from pathlib import Path; from tests.support.ghcn_fixture import CHANGED_2025, write_year; write_year(Path('.tmp/fixture'), 2025, CHANGED_2025)"
@@ -176,6 +177,11 @@ env LAKEHOUSE_WAREHOUSE=practice GHCN_SOURCE_ROOT=$PWD/.tmp/fixture DAGSTER_HOME
   `INSERT VALUES` do here? Why does no dbt model notice the new column?
 
 ## 5. Add an element to `fct_daily_weather`
+
+Do this one on a git branch (`git switch -c tavg`). The dbt models are shared by every warehouse:
+once this change is on your main branch, the main warehouse's next `make load` fails the same way
+the plain build below does, until its two facts are rebuilt with `--full-refresh` too. Switch
+back (`git switch -`) when you are done.
 
 Add the daily average temperature, TAVG, as `tavg_c`: put `'TAVG'` in the list of elements that
 count in `dbt_project/models/marts/fct_daily_weather.sql`, add a `max(...) filter (...) / 10.0 as
@@ -204,8 +210,7 @@ see the new column and test.
   would a plain build still not add the old station-day, although its TAVG row was there all
   along? Where did the table's earlier snapshots go? What did the full refresh cost in storage,
   and what will the next `make compact` do to the rebuilt table (`docs/postponed.md`,
-  "Partitioning dbt tables from their first build")? The main warehouse needs the same full
-  refresh before its next build.
+  "Partitioning dbt tables from their first build")?
 
 ## 6. Backfill a decade and full-refresh
 
@@ -291,8 +296,11 @@ cleanup"). Build it test first, like the rest of the project:
    separate, explicit step that names each file.
 
 - **Check:** in the test, deleting the listed files leaves the current rows and every remaining
-  snapshot readable. On the main warehouse, the dry run lists nothing for `fct_daily_weather`
-  while its first snapshot is kept, and lists the 491,639,730-byte file once it is expired.
+  snapshot readable. On the main warehouse, the dry run (it only reads) lists nothing for
+  `fct_daily_weather`: its first snapshot still references the 491,639,730-byte file. Do not
+  expire snapshots there: that gives up its time travel for good. In the practice warehouse,
+  after exercise 7's `make compact`, expire `fct_daily_weather`'s older snapshot: the dry run
+  then lists exactly the file the compaction replaced.
 - **Think:** a commit in flight has written its files but not yet committed them: how do you keep
   from deleting those (a minimum file age, the writer lock)? Can the table's credentials delete,
   or only write? The dropped tables of the first, failed load (about 1.17 GB) belong to no table

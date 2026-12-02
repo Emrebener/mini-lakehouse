@@ -48,3 +48,21 @@ def test_single_file_partitions_cannot_be_merged_so_they_do_not_trigger(lake):
         con.execute(f"INSERT INTO {table} VALUES ('{year}-02-01', 2)")
     # 11 partitions now hold two small files each: 22 mergeable files.
     assert needs_compaction(con, table, max_small_files=20)
+
+
+def test_an_unpartitioned_table_counts_as_one_partition(lake):
+    # iceberg_files has no `partition` column for a table without partitions (fct_station_month).
+    con = lake
+    con.execute("CREATE SCHEMA lake.maint")
+    table = "lake.maint.flat"
+    con.execute(f"CREATE TABLE {table} (v INT)")
+    con.execute(f"INSERT INTO {table} VALUES (1)")
+    assert not needs_compaction(con, table, max_small_files=0)  # one file: nothing to merge
+
+    for v in range(2, 23):
+        con.execute(f"INSERT INTO {table} VALUES ({v})")
+    # 22 small files in the table's single partition, all mergeable.
+    assert needs_compaction(con, table, max_small_files=20)
+    result = compact(con, table, force=True)
+    assert result.data_files_before == 22 and result.data_files_after == 1
+    assert con.execute(f"SELECT count(*), sum(v) FROM {table}").fetchone() == (22, 253)

@@ -38,10 +38,15 @@ def _file_counts(
 
     A small file is mergeable when another small data file shares its partition (same spec id
     and partition value): the rewrite merges files within a partition only, so a lone small
-    file in its partition can never be compacted away.
+    file in its partition can never be compacted away. An unpartitioned table is one partition:
+    iceberg_files then has no `partition` column at all.
     """
+    columns = {
+        row[0] for row in con.execute(f"DESCRIBE SELECT * FROM iceberg_files({table})").fetchall()
+    }
+    partition = "partition" if "partition" in columns else "NULL AS partition"
     return con.execute(
-        "WITH files AS (SELECT content, spec_id, partition, file_size_in_bytes "
+        f"WITH files AS (SELECT content, spec_id, {partition}, file_size_in_bytes "
         f"FROM iceberg_files({table})), "
         "small AS (SELECT count(*) AS n FROM files WHERE content = 0 AND file_size_in_bytes < ? "
         "GROUP BY spec_id, partition HAVING count(*) >= 2) "

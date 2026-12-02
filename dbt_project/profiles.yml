@@ -1,0 +1,13 @@
+mini_lakehouse:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: ":memory:"
+      schema: main
+      threads: 4
+      extensions:
+        - httpfs
+        - iceberg
+      settings:
+        memory_limit: "{{ env_var('LAKEHOUSE_MEMORY_LIMIT', '3GB') }}"

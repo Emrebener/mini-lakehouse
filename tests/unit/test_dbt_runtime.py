@@ -1,0 +1,49 @@
+import dataclasses
+
+import pytest
+
+from mini_lakehouse import dbt_runtime
+from mini_lakehouse.dbt_runtime import MANIFEST_DIR, DriverMismatch, check_driver, dbt_env
+from mini_lakehouse.settings import Settings
+
+
+def test_check_driver_needs_a_manifest(tmp_path):
+    with pytest.raises(DriverMismatch, match="make setup"):
+        check_driver(tmp_path)
+
+
+def write_manifest(directory, library):
+    (directory / "duckdb.toml").write_text(
+        f"[Driver]\nentrypoint = 'duckdb_adbc_init'\n[Driver.shared]\nlinux_amd64 = '{library}'\n"
+    )
+
+
+def test_check_driver_needs_the_library(tmp_path):
+    write_manifest(tmp_path, tmp_path / "missing.so")
+    with pytest.raises(DriverMismatch, match="make setup"):
+        check_driver(tmp_path)
+
+
+def test_check_driver_rejects_another_version(tmp_path, monkeypatch):
+    lib = tmp_path / "libduckdb.so"
+    lib.write_bytes(b"")
+    write_manifest(tmp_path, lib)
+    monkeypatch.setattr(dbt_runtime, "library_version", lambda path: "1.5.4")
+    with pytest.raises(DriverMismatch, match="1.5.4"):
+        check_driver(tmp_path)
+
+
+def test_check_driver_accepts_the_same_version(tmp_path, monkeypatch):
+    lib = tmp_path / "libduckdb.so"
+    lib.write_bytes(b"")
+    write_manifest(tmp_path, lib)
+    monkeypatch.setattr(dbt_runtime, "library_version", lambda path: dbt_runtime.duckdb.__version__)
+    check_driver(tmp_path)
+
+
+def test_dbt_env(tmp_path):
+    env = dbt_env(dataclasses.replace(Settings.from_env(), warehouse="test_x"))
+    assert env["ADBC_DRIVER_PATH"] == str(MANIFEST_DIR)
+    assert env["DBT_SEND_ANONYMOUS_USAGE_STATS"] == "false"
+    assert env["DBT_DISABLE_VERSION_CHECK"] == "true"
+    assert env["LAKEHOUSE_WAREHOUSE"] == "test_x"

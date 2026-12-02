@@ -3,6 +3,7 @@
 setup:
 	bash scripts/setup_env.sh
 	uv sync
+	uv run python scripts/setup_driver.py
 
 # `up -d --wait` alone fails while the one-shot services exit, so start the long-running
 # ones, wait until they are healthy, then wait for lakekeeper-setup and fail unless it exited 0.

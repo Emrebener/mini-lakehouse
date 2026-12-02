@@ -1,0 +1,19 @@
+name: mini_lakehouse
+version: "0.1"
+profile: mini_lakehouse
+
+flags:
+  use_catalogs_v2: true
+
+models:
+  mini_lakehouse:
+    +catalog_name: lake
+    staging:
+      +schema: staging
+    marts:
+      +schema: marts
+
+seeds:
+  mini_lakehouse:
+    +catalog_name: lake
+    +schema: staging

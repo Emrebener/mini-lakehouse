@@ -1,0 +1,10 @@
+catalogs:
+  - name: lake
+    type: iceberg_rest
+    table_format: iceberg
+    config:
+      duckdb:
+        endpoint: "{{ env_var('LAKEHOUSE_CATALOG_URI', 'http://localhost:8181/catalog') }}"
+        warehouse: "{{ env_var('LAKEHOUSE_WAREHOUSE', 'lakehouse') }}"
+        authorization_type: NONE
+        access_delegation_mode: VENDED_CREDENTIALS

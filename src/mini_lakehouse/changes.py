@@ -95,10 +95,12 @@ def compute_changes(
     on = " AND ".join(f"s.{_q(k)} = t.{_q(k)}" for k in key)
     differs = " OR ".join(f"s.{_q(c)} IS DISTINCT FROM t.{_q(c)}" for c in compared) or "false"
     key_out = ", ".join(f"coalesce(s.{_q(k)}, t.{_q(k)}) AS {_q(k)}" for k in key)
+    # With no compared columns (every column is a key), rows can only come, go or come back.
+    values_out = "".join(f"s.{_q(c)}, " for c in compared)
     first = _q(key[0])
     con.execute(f"""
         CREATE OR REPLACE TEMP TABLE _changes AS
-        SELECT {key_out}, {_cols(compared, "s.")},
+        SELECT {key_out}, {values_out}
             CASE
                 WHEN t.{first} IS NULL THEN 'insert'
                 WHEN s.{first} IS NULL THEN 'delete'

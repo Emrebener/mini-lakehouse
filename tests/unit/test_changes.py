@@ -63,6 +63,22 @@ def test_scope_with_a_top_level_or_still_counts_only_live_rows(con):
     assert counts.live_rows == 1  # row 4 is marked deleted
 
 
+def test_a_table_with_only_key_columns_can_still_change(con):
+    # A spec whose columns are all key columns has nothing to compare: rows can only come, go
+    # or come back (sync_table's MERGE handles an empty `compared` the same way).
+    counts = compute_changes(
+        con,
+        source_sql="SELECT * FROM (VALUES (1), (4), (9)) s(id)",
+        target="t",
+        key=KEY,
+        compared=[],
+        scope=None,
+    )
+    actions = dict(con.execute("SELECT id, _action FROM _changes").fetchall())
+    assert actions == {2: "delete", 3: "delete", 4: "update", 9: "insert"}
+    assert (counts.inserted, counts.updated, counts.deleted) == (1, 1, 2)
+
+
 def test_running_twice_replaces_the_changes_table(con):
     source = "SELECT * FROM (VALUES (9, 90, NULL)) s(id, v, flag)"
     changes(con, source)

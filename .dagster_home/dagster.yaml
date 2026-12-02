@@ -1,0 +1,8 @@
+# Instance config for `dg dev`. `make dev` starts it with DAGSTER_HOME pointing at this folder,
+# so run history survives restarts.
+#
+# One writer at a time (spec 8.6): queue runs so only one executes at once. `dg launch` runs
+# in-process and skips this queue; the writer lock covers that case.
+concurrency:
+  runs:
+    max_concurrent_runs: 1

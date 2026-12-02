@@ -1,4 +1,6 @@
-.PHONY: setup up down lint test test-integration
+.PHONY: setup up down lint test test-integration dev load backfill full-refresh
+
+CURRENT_YEAR := $(shell date -u +%Y)
 
 setup:
 	bash scripts/setup_env.sh
@@ -24,3 +26,24 @@ test:
 
 test-integration:
 	uv run pytest -m integration
+
+# The Dagster UI, with the run queue from .dagster_home/dagster.yaml. The schedules and the
+# automation sensor run only while this is up, and only once switched on in the UI.
+dev:
+	DAGSTER_HOME=$(PWD)/.dagster_home uv run dg dev
+
+# The default years and the reference tables into RAW, then every dbt model. `dg launch` runs
+# in-process, outside the run queue; the writer lock keeps it from overlapping another writer.
+load:
+	DAGSTER_HOME=$(PWD)/.dagster_home uv run dg launch --assets raw/ghcn_daily --partition-range "2024...$(CURRENT_YEAR)"
+	DAGSTER_HOME=$(PWD)/.dagster_home uv run dg launch --assets raw/ghcn_stations,raw/ghcn_countries,raw/ghcn_states,raw/ghcn_elements
+	DAGSTER_HOME=$(PWD)/.dagster_home uv run dg launch --assets group:transform
+
+# Any range of years into RAW, in one run: make backfill YEARS=1990...1999
+backfill:
+	@test -n "$(YEARS)" || { echo "Usage: make backfill YEARS=1990...1999"; exit 1; }
+	DAGSTER_HOME=$(PWD)/.dagster_home uv run dg launch --assets raw/ghcn_daily --partition-range "$(YEARS)"
+
+# Rebuild every dbt model from scratch, e.g. after a large backfill: merging is slow per row.
+full-refresh:
+	uv run python -m mini_lakehouse.dbt_runtime build --full-refresh

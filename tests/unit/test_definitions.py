@@ -1,0 +1,137 @@
+"""The Dagster code location: assets, lineage, checks, partitions, schedules and automation."""
+
+import dataclasses
+import os
+import shutil
+import sys
+from datetime import UTC, date, datetime
+from pathlib import Path
+
+import dagster as dg
+
+from mini_lakehouse.dbt_project import dbt_environment
+from mini_lakehouse.dbt_runtime import MANIFEST_DIR
+from mini_lakehouse.definitions import defs as load_definitions
+from mini_lakehouse.defs.automation import daily_reference_refresh, daily_refresh
+from mini_lakehouse.defs.dbt import lakehouse_dbt_assets
+from mini_lakehouse.defs.ingestion import YEARS
+from mini_lakehouse.settings import REPO_ROOT, Settings
+
+DAILY = dg.AssetKey(["raw", "ghcn_daily"])
+REFERENCE = [
+    dg.AssetKey(["raw", name])
+    for name in ("ghcn_stations", "ghcn_countries", "ghcn_states", "ghcn_elements")
+]
+
+
+def test_assets_and_lineage():
+    defs = load_definitions()
+    keys = {k.to_user_string() for k in defs.resolve_asset_graph().get_all_asset_keys()}
+    assert {
+        "raw/ghcn_daily",
+        "raw/ghcn_stations",
+        "raw/ghcn_countries",
+        "raw/ghcn_states",
+        "raw/ghcn_elements",
+        "staging/stg_ghcn__observations",
+        "staging/stg_ghcn__stations",
+        "staging/stg_ghcn__elements",
+        "marts/dim_station",
+        "marts/dim_element",
+        "marts/fct_daily_weather",
+        "marts/fct_station_month",
+    } <= keys
+    graph = defs.resolve_asset_graph()
+    assert DAILY in graph.get(dg.AssetKey(["staging", "stg_ghcn__observations"])).parent_keys
+
+
+def test_every_raw_asset_declares_both_checks():
+    checks = load_definitions().resolve_asset_graph().asset_check_keys
+    for key in (DAILY, *REFERENCE):
+        assert {c.name for c in checks if c.asset_key == key} == {
+            "live_rows_match_source",
+            "no_duplicate_live_keys",
+        }
+
+
+def test_every_resource_is_provided():
+    # Building the job of all assets fails if an asset needs a resource that is not defined.
+    load_definitions().resolve_implicit_global_asset_job_def()
+
+
+def test_year_partitions():
+    keys = YEARS.get_partition_keys()
+    assert keys[0] == "1750" and keys[-1] == str(date.today().year)
+
+
+def test_daily_refresh_requests_two_years_and_the_reference_tables():
+    # Two schedules on one cron: the scheduler launches a schedule's own job only, whatever
+    # job_name a RunRequest names, so one schedule cannot start both jobs.
+    context = dg.build_schedule_context(
+        scheduled_execution_time=datetime(2026, 12, 1, 12, tzinfo=UTC)
+    )
+    by_job = {
+        schedule.job_name: schedule.evaluate_tick(context).run_requests
+        for schedule in (daily_refresh, daily_reference_refresh)
+    }
+    assert set(by_job) == {"raw_daily_job", "raw_reference_job"}
+    [daily] = by_job["raw_daily_job"]
+    assert daily.tags["dagster/asset_partition_range_start"] == "2025"
+    assert daily.tags["dagster/asset_partition_range_end"] == "2026"
+    assert len(by_job["raw_reference_job"]) == 1
+    for schedule in (daily_refresh, daily_reference_refresh):
+        assert (schedule.cron_schedule, schedule.execution_timezone) == ("0 12 * * *", "UTC")
+
+
+def test_a_raw_refresh_requests_every_dbt_asset():
+    """The automation sensor's view of the 12:00 refresh, with most years never loaded."""
+    defs = load_definitions()
+    instance = dg.DagsterInstance.ephemeral()
+
+    def materialized(key, partition=None):
+        instance.report_runless_asset_event(dg.AssetMaterialization(key, partition=partition))
+
+    def evaluate(minute, cursor=None):
+        return dg.evaluate_automation_conditions(
+            defs=defs,
+            instance=instance,
+            evaluation_time=datetime(2026, 12, 1, 12, minute, tzinfo=UTC),
+            cursor=cursor,
+        )
+
+    for year in ("2024", "2025"):
+        materialized(DAILY, year)
+    for key in (*REFERENCE, *lakehouse_dbt_assets.keys):
+        materialized(key)
+    before = evaluate(0)
+    assert before.total_requested == 0
+
+    for year in ("2025", "2026"):
+        materialized(DAILY, year)
+    for key in REFERENCE:
+        materialized(key)
+    after = evaluate(5, before.cursor)
+    # Every dbt model reads RAW, directly or through another model.
+    assert {k for k in lakehouse_dbt_assets.keys if after.get_num_requested(k)} == set(
+        lakehouse_dbt_assets.keys
+    )
+
+
+def test_dbt_runs_the_venv_dbt_with_dbt_env():
+    dbt = load_definitions().resources["dbt"]
+    assert dbt.dbt_executable == str(Path(sys.executable).parent / "dbt")
+
+    before = dict(os.environ)
+    with dbt_environment(dataclasses.replace(Settings.from_env(), warehouse="test_x")):
+        assert os.environ["ADBC_DRIVER_PATH"] == str(MANIFEST_DIR)
+        assert os.environ["TZ"] == "UTC"
+        assert os.environ["DBT_SEND_ANONYMOUS_USAGE_STATS"] == "false"
+        assert os.environ["LAKEHOUSE_WAREHOUSE"] == "test_x"
+    assert dict(os.environ) == before
+
+
+def test_instance_allows_one_run_at_a_time(tmp_path, monkeypatch):
+    shutil.copy(REPO_ROOT / ".dagster_home" / "dagster.yaml", tmp_path / "dagster.yaml")
+    monkeypatch.setenv("DAGSTER_HOME", str(tmp_path))
+    with dg.DagsterInstance.get() as instance:
+        assert instance.get_concurrency_config().run_queue_config.max_concurrent_runs == 1

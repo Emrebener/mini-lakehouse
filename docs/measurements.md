@@ -162,8 +162,9 @@ run inside the first `make load` and then alone with `python -m mini_lakehouse.d
 | 3GB | 4 | passed in 4 of 4 runs, 7.1 to 9.8 s each, largest process 2.84 GiB |
 
 So dbt now runs DuckDB with `LAKEHOUSE_THREADS` (`profiles.yml`, `dbt_env`), and the default is
-4 in Python and in dbt. A test pins that dbt's DuckDB reports the configured threads and memory
-limit.
+4 in Python and in dbt: at the default 3GB limit, 6 threads ran out of memory in 3 of 4 runs and
+4 threads passed in 4 of 4. A test pins that dbt's DuckDB reports the configured threads and
+memory limit.
 
 ## Test bounds against real data
 
@@ -198,8 +199,25 @@ Listing the bucket (`read_blob('s3://noaa-ghcn-pds/parquet/by_year/*/*/*.parquet
 
 `make backfill YEARS=1750...2023` therefore loaded 1750 (344,589 rows) and stopped at 1751 with
 `SourceError: year 1751: no source files`, without a retry: 23 s, exit code 2. That is the sync's
-rule: only the current year may have no files yet. So, as things stand, no single command loads
-1750 to 2023. It takes two ranges, `1750...1750` and `1763...2023` (or `...2026`).
+rule: only the current year may have no files yet. One range cannot load the full history.
+
+### The command: `make backfill-all`
+
+`make backfill-all` lists the years the source publishes, splits them into runs of consecutive
+years, and launches `raw/ghcn_daily` over each run as `make backfill` does, stopping at the first
+that fails. `ARGS=--dry-run` prints the plan only. Against NOAA on 2026-12-02:
+
+```
+$ make backfill-all ARGS=--dry-run
+s3://noaa-ghcn-pds: 265 years with files, in 2 ranges: 1750...1750, 1763...2026
+```
+
+The listing took 3.4 s (the whole command) and 15 HTTP requests, all of them list requests on
+the bucket (`duckdb_logs_parsed('HTTP')`): 14,177 keys at 1,000 per page. No file is read.
+
+The full history below was loaded before this command existed, by launching the same two ranges
+by hand, so its time is the sum of those two runs. The command itself ran for real only on test
+data (an integration test with a gap in the years); it was not run again over NOAA's history.
 
 ### Key and scope rules
 
@@ -210,7 +228,8 @@ source rows, no duplicate live key) passed for every year.
 ### The load
 
 Into a second warehouse, `lakehouse_full` (see [What stays loaded](#what-stays-loaded)), with the
-Makefile's `backfill` command line and that warehouse:
+Makefile's `backfill` command line and that warehouse. `LAKEHOUSE_WAREHOUSE=lakehouse_full make
+backfill-all` launches the same two ranges.
 
 ```
 LAKEHOUSE_WAREHOUSE=lakehouse_full DAGSTER_HOME=$PWD/.tmp/dagster_home_full \
@@ -275,7 +294,12 @@ in the table's older snapshots, and the `DELETE` left 32 delete files (1,600,359
 
 ## Compaction: `make compact`
 
-Run once on the main warehouse at 06:13:20, in 0.6 s. It printed:
+The main warehouse's `raw.ghcn_daily` held 32 delete files, all from the hand-run `DELETE`, each
+in a partition with a single data file.
+
+### The first run did nothing and said otherwise
+
+Run on the main warehouse at 06:13:20, in 0.6 s, the first version printed:
 
 ```
 lake.raw.ghcn_daily: data files 35 -> 35, delete files removed 32, 0 bytes rewritten
@@ -284,23 +308,58 @@ lake.marts.fct_daily_weather: no compaction needed
 lake.marts.fct_station_month: no compaction needed
 ```
 
-- **What it did: nothing.** `raw.ghcn_daily` has the same 36 snapshots, 35 data files and 32
-  delete files as before, and it still crosses the threshold. "delete files removed 32" is the
-  number of delete files before the rewrite, not the number removed. The rewrite returns a
-  `removed_delete_files_count` of its own, which the command does not print.
-- **Why:** each of the 32 partitions with a delete file holds one data file, and the rewrite runs
-  with `min_input_files => 2`. In a throwaway warehouse with three single-file partitions, two of
-  them with deletes, `min_input_files => 2` rewrote nothing. `min_input_files => 1` removed both
-  delete files, but it also rewrote the partition that had none (3 files rewritten, 2 written).
-- These single-file partitions come from the hand-run `DELETE`. A sync that changes rows writes
-  the new row versions as a new data file in the same partition, so a partition with deletes
-  from the sync should hold two or more files. That is expected from how merge-on-read works,
-  not tested here.
-- Before the fix in this round, the same command failed with a `BinderException` on
-  `fct_station_month`, because `iceberg_files` has no `partition` column for a table without
-  partitions.
-- On `lakehouse_full`, the same check (`needs_compaction`, run on its own) finds nothing to do:
-  265 data files, one per partition, and no delete files.
+`raw.ghcn_daily` kept the same 36 snapshots, 35 data files and 32 delete files. "delete files
+removed 32" was the number before the rewrite, and the table still crossed the threshold, so the
+weekly job would have repeated that run every week. (Before an earlier fix in this round, the
+command had failed outright with a `BinderException` on `fct_station_month`: `iceberg_files` has
+no `partition` column for a table without partitions.)
+
+### Why a lone data file keeps its delete files
+
+DuckDB 2.0.1's `iceberg_rewrite_data_files` chooses data files by size only. A file below 75% of
+the 512 MiB target, or above 180% of it, is a candidate, and a partition is rewritten when it
+holds at least `min_input_files` candidates or one oversized file (the extension's
+`rewrite_data_files_planner.cpp` at the installed build). Delete files play no part in the
+choice, and the installed build rejects `delete_file_threshold` and `delete_ratio_threshold`
+("Invalid named parameter"). The extension's source gained them on 2026-11-26; the installed
+build is from 2026-11-18.
+
+In a throwaway warehouse with four year partitions (one file with some rows deleted, one file
+without deletes, one file with every row deleted, two small files):
+
+| Options | Result |
+|---|---|
+| `min_input_files => 2`, the call `make compact` makes | no single-file partition rewritten (tried on single-file partitions only) |
+| `min_input_files => 1`, `min_file_size_bytes => 0` (with or without a wide `max_file_size_bytes`) | nothing rewritten, not even the files with deletes |
+| `min_input_files => 1`, default minimum size | every partition rewritten, the one without deletes too |
+| `min_input_files => 1`, `max_files_to_rewrite => 1` | the first partition only, whether or not it has deletes |
+
+No combination rewrites only the files that have deletes.
+
+### The second version
+
+- The check counts only delete files a rewrite can reach: those in a partition that the rewrite
+  will choose, by the same size band, which `make compact` now passes to the rewrite. Reads still
+  apply the others (merge-on-read).
+- The report gives the delete files before and after the rewrite, both counted from
+  `iceberg_files`.
+- Run twice on the main warehouse after the change, each time in under 0.5 s:
+
+  ```
+  lake.raw.ghcn_daily: no compaction needed
+  lake.staging.stg_ghcn__observations: no compaction needed
+  lake.marts.fct_daily_weather: no compaction needed
+  lake.marts.fct_station_month: no compaction needed
+  ```
+
+  The snapshot counts stayed 36, 1, 1 and 1. `raw.ghcn_daily` has 32 delete files and none a
+  rewrite can reach.
+- A sync that changes rows writes the new versions as a new data file in the same partition, so
+  a partition with deletes from the sync should hold two or more candidates and stay reachable.
+  That follows from merge-on-read and the size band (a year's file is about 120 MB, under the
+  384 MiB bound), not from a run on real data.
+- On `lakehouse_full`, the check finds nothing to do: 265 data files, one per partition, and no
+  delete files.
 
 ## Not measured
 

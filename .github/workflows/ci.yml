@@ -18,6 +18,8 @@ jobs:
 
   integration:
     runs-on: ubuntu-latest
+    # The job takes about 3 minutes; a hung service or test must not hold a runner for 6 hours.
+    timeout-minutes: 20
     env:
       # No integration test may read NOAA: a test that used the default source would fail.
       GHCN_SOURCE_ROOT: /nonexistent

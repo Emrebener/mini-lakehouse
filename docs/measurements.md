@@ -1,0 +1,310 @@
+# Measurements
+
+Numbers from real runs against NOAA's public bucket, taken on 2026-12-02 between 04:56 and
+06:16 UTC. Every number below comes from a command that was run; anything not measured says so.
+NOAA republishes its yearly files daily at about 09:00 to 10:00 UTC; every run here finished
+before that.
+
+## The machine and the settings
+
+- **Host:** AMD Ryzen 7 6800H (8 cores, 16 threads), 14.9 GiB RAM, 23 GiB swap, NVMe SSD,
+  Arch Linux (kernel 7.2.14), Docker 29.9.3 with Compose 5.7.0.
+- **Not a quiet machine:** a desktop session with a game, a browser and about 30 other containers
+  was running. At the start 2.6 GiB was available and 8.9 GiB of swap was in use. Timings
+  depend on that and on the network to NOAA's bucket (in us-east-1).
+- **Versions:** DuckDB 2.0.1 (Python and dbt), dbt-oss 2.0.11, Dagster 1.13.31, Lakekeeper
+  0.15.1, SeaweedFS 4.36, Postgres 17.
+- **Settings:** the defaults, `LAKEHOUSE_MEMORY_LIMIT=3GB` and `LAKEHOUSE_THREADS=4`, in Python
+  and in dbt. Before these runs the thread default was 6 and dbt ignored the setting; the dbt
+  build then ran out of memory (see [Memory](#memory)).
+- **How memory was sampled:** every 10 to 13 seconds: `MemAvailable` and swap from
+  `/proc/meminfo`, SeaweedFS's container memory from `docker stats --no-stream`, the resident
+  size of the pipeline's processes from `ps`, and DuckDB's spill folder with `du`. Peaks between
+  samples are missed. `/usr/bin/time -v` gives each command's wall time and its largest process.
+- **How size was measured:** `iceberg_files()` for the files each table references, SeaweedFS's
+  filer (`fs.du` in `weed shell`) for everything in a table's folder, including metadata, and
+  `du -sb /data` in the SeaweedFS container for the volume.
+
+## Default years (2024 to 2026): `make load`
+
+Success criterion 2. Run on an empty warehouse at the defaults, 05:12:09 to 05:15:25.
+
+| Step | Time | Result |
+|---|---|---|
+| `raw/ghcn_daily`, 2024 to 2026 (one run) | 1 min 19 s run, 1 min 15 s step | 2024 in 28 s, 2025 in 26 s, 2026 in 21 s |
+| The four reference tables (one run, in parallel) | 9 s run | countries 1.7 s, states 2.8 s, stations 5.2 s, elements 5.7 s |
+| `dbt build` (one run) | 1 min 31 s run, 1 min 27 s build | 32 of 32 nodes passed |
+| **`make load`, total** | **3 min 16 s** | exit 0 |
+
+- The dbt models that took longest: `fct_daily_weather` 41.8 s, `fct_station_month` 26.0 s,
+  `stg_ghcn__observations` 17.8 s. The other four took under a second each.
+- **Checks:** all 35 passed: two per RAW asset (10) and the 25 dbt tests.
+- **What was read from NOAA** (from the run metadata):
+
+  | Year | Files | Bytes | Rows |
+  |---|---|---|---|
+  | 2024 | 137 | 120,847,152 | 38,455,780 |
+  | 2025 | 127 | 117,198,901 | 36,355,784 |
+  | 2026 (to the day of the run) | 112 | 93,195,068 | 29,397,028 |
+  | Total | 376 | 331,241,121 | 104,208,592 |
+
+  The reference files: stations 11,441,526 bytes (133,041 stations), countries 3,659 bytes (219),
+  states 1,086 bytes (74). The element list is the committed CSV (395 bytes, 10 elements).
+
+### The first attempt failed
+
+The first `make load` (04:56:59, with `LAKEHOUSE_MEMORY_LIMIT=2GB` and `LAKEHOUSE_THREADS=4`
+because only 2.6 GiB was free) loaded RAW in 1 min 49 s, then the dbt build failed after
+1 min 35 s: the `unique` test on `fct_daily_weather.daily_weather_id` ran out of memory, and
+`fct_station_month` and its three tests were skipped (32 nodes: 27 succeeded, 1 error, 4
+skipped). The 21 other tests that ran passed, among them every `is_between` test and the
+`relationships` test on `fct_daily_weather`. See [Memory](#memory) for the cause and the fix. Its
+tables were dropped before the run above (their files stay in the store: dropping a table does
+not remove them here).
+
+## A second run with nothing changed: `make load` again
+
+Success criterion 3. Run right after, 05:16:31 to 05:20:08.
+
+| Step | Time | Written |
+|---|---|---|
+| `raw/ghcn_daily`, 2024 to 2026 | 2 min 32 s run, 2 min 28 s step: 2024 in 66 s, 2025 in 40 s, 2026 in 43 s | nothing |
+| The four reference tables | 10 s run | nothing |
+| `dbt build` | 35 s run, 30.8 s build (`fct_station_month` 18.1 s, `fct_daily_weather` 10.7 s) | nothing |
+| **`make load`, total** | **3 min 37 s** | **no new snapshot in any of the 12 tables** |
+
+- The run metadata for every year and every reference table reads `inserted 0, updated 0,
+  deleted 0, snapshot_id None`. Each source had the same file count and total size as in the
+  first run, and the sync found no row that differed, so NOAA had not changed the data in
+  between.
+- The snapshot count of every table, RAW, STAGING and MARTS, was the same before and after
+  (`iceberg_snapshots`): `raw.ghcn_daily` 3, every other table 1.
+- An unchanged year costs more than a new one: comparing a year with the table reads the source
+  several times and joins it with the year's 30 to 38 million rows.
+
+## The tables after the default load
+
+| Table | Rows | Snapshots | Data files | Data bytes (`iceberg_files`) | Folder bytes (filer) |
+|---|---|---|---|---|---|
+| raw.ghcn_daily | 104,208,592 | 3 | 3 | 346.5 MB | 346,497,413 |
+| raw.ghcn_stations | 133,041 | 1 | 1 | 3.6 MB | 3,639,086 |
+| raw.ghcn_countries | 219 | 1 | 1 | under 0.1 MB | 10,295 |
+| raw.ghcn_states | 74 | 1 | 1 | under 0.1 MB | 8,119 |
+| raw.ghcn_elements | 10 | 1 | 1 | under 0.1 MB | 7,927 |
+| staging.stg_ghcn__observations | 104,208,592 | 1 | 1 | 347.9 MB | 347,934,829 |
+| staging.stg_ghcn__stations | 133,041 | 1 | 1 | 3.6 MB | 3,648,435 |
+| staging.stg_ghcn__elements | 10 | 1 | 1 | under 0.1 MB | 7,255 |
+| marts.fct_daily_weather | 34,766,636 | 1 | 1 | 491.6 MB | 491,647,157 |
+| marts.fct_station_month | 1,342,863 | 1 | 1 | 26.3 MB | 26,262,531 |
+| marts.dim_station | 133,041 | 1 | 1 | 3.6 MB | 3,648,448 |
+| marts.dim_element | 10 | 1 | 1 | under 0.1 MB | 7,263 |
+
+- No table had a delete file. Every row was live.
+- **By layer (folder bytes):** RAW 350,162,840 (350 MB), STAGING 351,590,519 (352 MB), MARTS
+  521,565,399 (522 MB), total 1,223,318,758 (1.22 GB). `raw.ghcn_daily` holds 1.05 times the
+  bytes read from NOAA.
+- **The volume** grew by 1,223,716,446 bytes, from 1,219,951,270 to 2,443,667,716 (`du -sb
+  /data`). Before the load the bucket held 33,658,876 bytes that integration tests left behind
+  and 1,165,213,657 bytes from the dropped first attempt (filer `fs.du`).
+- `fct_daily_weather` and `stg_ghcn__observations` are one Parquet file each: dbt's first build
+  writes a table in one statement. `fct_daily_weather`'s file has 26 row groups of about 1.33
+  million rows.
+
+### Compared with the spike (design spec, section 6.8)
+
+The spike measured 2025 alone from a local copy, with 6 threads; these runs read NOAA's bucket
+over the network with 4 threads, and the machine was busier.
+
+| 2025 | Spike | Here |
+|---|---|---|
+| Load into an empty table | `MERGE`: 55 s, 119 MB; plain `INSERT`: 6 s, 128 MB in 12 files | the sync's insert path, with validation: 26 s, one file of 122,301,871 bytes |
+| Sync of the unchanged year | 48 s (`MERGE`), nothing written | 40 s, nothing written |
+
+The dbt build is not comparable: the spike built one 36M-row staging table, two marts and two
+tests in 4 to 5 s; here 7 models and 25 tests over 104M rows took 1 min 27 s on the first build
+and 30.8 s with nothing to do.
+
+## Memory
+
+### The default years
+
+| | First load (`make load`) | Second load, nothing changed |
+|---|---|---|
+| SeaweedFS, highest sample | 1,949 MiB | 1,721 MiB |
+| The RAW step's process, highest sample | 1,673 MiB | 3,151 MiB, with up to 3.1 GB spilled to `.tmp/` |
+| The dbt process, highest sample | 3,087 MiB | 3,025 MiB |
+| Largest process (`time -v`) | 3.20 GiB | 3.20 GiB |
+| Host memory available, lowest sample | 1,031 MiB | 843 MiB |
+| Swap in use, highest sample | 12,745 MiB (10,335 at the start) | 13,405 MiB |
+
+SeaweedFS used up to 2.0 GiB (2.004 GiB in the first attempt), more than the 0.5 to 1.2 GiB seen
+in the spike, and kept 1.5 to 1.7 GiB after the loads finished.
+
+### Why the dbt build ran out of memory, and the fix
+
+The `unique` test on `fct_daily_weather` groups 34.8 million distinct 22-character keys. Most of
+that state can spill to disk, but each thread also holds memory that cannot: scanning just the
+`daily_weather_id` column with 6 threads took 925 MiB of DuckDB's non-spillable allocations
+(`duckdb_memory()`, tag `ALLOCATOR`), while scanning `station_id` from a whole RAW year took
+30 MiB. The keys are unique, so Parquet stores them without a dictionary, up to 35 MB per row
+group.
+
+DuckDB in dbt did not get `LAKEHOUSE_THREADS` and took one thread per core, 16 here. The test,
+run inside the first `make load` and then alone with `python -m mini_lakehouse.dbt_runtime test
+--select unique_fct_daily_weather_daily_weather_id` on the loaded tables:
+
+| Memory limit | DuckDB threads | Result |
+|---|---|---|
+| 2GB | 16 (DuckDB's default in dbt) | out of memory in 3 of 3 runs (one in `make load`) |
+| 3GB | 16 (DuckDB's default in dbt) | out of memory in 1 of 1 run |
+| 2GB | 4 | out of memory in 1 of 1 run |
+| 3GB | 6 | out of memory in 3 of 4 runs |
+| 3GB | 4 | passed in 4 of 4 runs, 7.1 to 9.8 s each, largest process 2.84 GiB |
+
+So dbt now runs DuckDB with `LAKEHOUSE_THREADS` (`profiles.yml`, `dbt_env`), and the default is
+4 in Python and in dbt. A test pins that dbt's DuckDB reports the configured threads and memory
+limit.
+
+## Test bounds against real data
+
+No test failed on real data once the build had the memory it needs, so no bound and no test was
+changed. The values the default years produced, against the bounds in `_marts.yml` and
+`_staging.yml`:
+
+| Column | Lowest | Highest | Bound |
+|---|---|---|---|
+| fct_daily_weather.tmax_c | -78.0 | 53.9 | -90 to 60 |
+| fct_daily_weather.tmin_c | -85.4 | 43.0 | -90 to 60 |
+| fct_daily_weather.prcp_mm | 0.0 | 852.0 | 0 to 2000 |
+| fct_daily_weather.snow_mm | 0 | 1,250 | 0 to 20000 |
+| fct_daily_weather.snwd_mm | 0 | 9,960 | 0 to 20000 |
+| stg_ghcn__stations.latitude | -90.0 | 83.65 | -90 to 90 |
+| stg_ghcn__stations.longitude | -179.9947 | 179.7414 | -180 to 180 |
+
+- `climate_network` holds only HCN (1,218 stations), CRN (234) and nothing (131,589).
+- Every station in `raw.ghcn_daily` for 2024 to 2026 is in NOAA's stations file, so both
+  `relationships` tests pass without exceptions.
+- 117,395 observations in STAGING failed NOAA's quality check and are left out of the marts.
+
+## Full history in RAW
+
+Success criterion 8. RAW only: no dbt model was built on it.
+
+### NOAA has no files for 1751 to 1762
+
+Listing the bucket (`read_blob('s3://noaa-ghcn-pds/parquet/by_year/*/*/*.parquet')`) on
+2026-12-02 found files for 265 years: 1750, and 1763 to 2026. In all, 14,177 files and
+9,459,945,082 bytes (the design spec counted 14,292 files and 9.6 GB on 2026-11-30).
+
+`make backfill YEARS=1750...2023` therefore loaded 1750 (344,589 rows) and stopped at 1751 with
+`SourceError: year 1751: no source files`, without a retry: 23 s, exit code 2. That is the sync's
+rule: only the current year may have no files yet. So, as things stand, no single command loads
+1750 to 2023. It takes two ranges, `1750...1750` and `1763...2023` (or `...2026`).
+
+### Key and scope rules
+
+Every one of the 265 years passed the sync's validation: no duplicate key, no null key, no row
+outside its year. No year had to be skipped for these rules. Both RAW checks (live rows equal
+source rows, no duplicate live key) passed for every year.
+
+### The load
+
+Into a second warehouse, `lakehouse_full` (see [What stays loaded](#what-stays-loaded)), with the
+Makefile's `backfill` command line and that warehouse:
+
+```
+LAKEHOUSE_WAREHOUSE=lakehouse_full DAGSTER_HOME=$PWD/.tmp/dagster_home_full \
+  uv run dg launch --assets raw/ghcn_daily --partition-range "1750...1750"    # 11.4 s
+LAKEHOUSE_WAREHOUSE=lakehouse_full DAGSTER_HOME=$PWD/.tmp/dagster_home_full \
+  uv run dg launch --assets raw/ghcn_daily --partition-range "1763...2026"    # 48 min 7 s
+```
+
+The second command ran from 05:24:03 to 06:12:11 UTC; the step took 47 min 46 s.
+
+| | |
+|---|---|
+| Rows | 3,260,473,317, all live |
+| Years (partitions) | 265, one data file and one snapshot each |
+| Data files (`iceberg_files`) | 10,000,938,503 bytes |
+| The warehouse's folder (filer) | 10,005,962,245 bytes |
+| Volume growth (`du -sb /data`) | 10,013,492,462 bytes |
+| Read from NOAA | 14,177 files, 9,459,945,082 bytes (RAW holds 1.06 times that) |
+| Largest year | 2010, 41,563,515 rows |
+
+| Years | Rows | Data bytes | Sync time per year: average, longest |
+|---|---|---|---|
+| 1750 to 1899 | 41,815,378 | 89,521,855 | 1.4 s, 5 s (1763 to 1899) |
+| 1900 to 1949 | 565,836,389 | 1,569,204,941 | 9.5 s, 21 s |
+| 1950 to 1999 | 1,638,827,014 | 5,030,566,020 | 27.5 s, 39 s |
+| 2000 to 2023 | 909,785,944 | 2,964,309,337 | 30.8 s, 37 s |
+| 2024 to 2026 | 104,208,592 | 347,336,350 | 26.0 s, 32 s |
+
+The time per year is the gap between consecutive "year N" log lines. From 1900 on, the sync
+loaded 1.2 to 1.3 million rows per second.
+
+**Memory and disk during the load:** SeaweedFS's highest sample was 2,385 MiB, at the end of the
+load. Right after it, with the counting queries above, SeaweedFS held 3.3 GiB, and 1.9 GiB a few
+minutes later. The pipeline's largest process reached 3.10 GiB (`time -v`; highest sample 2,989
+MiB), and DuckDB spilled nothing worth counting (`.tmp/` never held more than 4 MB, logs
+included). The host's available memory fell to 709 MiB at the lowest sample, and swap in use rose
+to 14,399 MiB. Free disk space fell by 10.2 GB, from 102,939,308,032 to 92,694,044,672 bytes.
+
+**Not measured:** whether a run longer than an hour fails when the one-hour storage credentials
+expire. This one took 48 minutes.
+
+## What stays loaded
+
+The full history stays in the second warehouse, `lakehouse_full`. The main warehouse,
+`lakehouse`, holds 2024 to 2026, the years that STAGING and MARTS are built and tested on. Why:
+
+- The dbt models read all of RAW. With 3.26 billion rows in the main RAW, the next `make load` or
+  daily refresh would merge 31 times the default rows into STAGING and the marts, and merging is
+  the slow path. The design promises the models for 2024 onward only, and building them over the
+  full history is on the postponed list.
+- On this machine the default build already needs about 3 GiB for DuckDB next to 2 GiB for
+  SeaweedFS, with about 1 GiB left. The test that set the memory floor, `unique` on
+  `fct_daily_weather`, grows with the rows.
+- No dbt build ran over the full RAW, so its limit is not measured.
+
+`lakehouse_full` has its own folder in the bucket (`lakehouse_full/`), 10.0 GB.
+
+Two stray loads went into the main warehouse on the way: 1750 from the `make backfill` above, and
+1763 to 1793 from a backfill stopped once the full history was to go to its own warehouse.
+Their 384,687 rows were removed with one `DELETE` under the writer lock. They are still readable
+in the table's older snapshots, and the `DELETE` left 32 delete files (1,600,359 bytes).
+
+## Compaction: `make compact`
+
+Run once on the main warehouse at 06:13:20, in 0.6 s. It printed:
+
+```
+lake.raw.ghcn_daily: data files 35 -> 35, delete files removed 32, 0 bytes rewritten
+lake.staging.stg_ghcn__observations: no compaction needed
+lake.marts.fct_daily_weather: no compaction needed
+lake.marts.fct_station_month: no compaction needed
+```
+
+- **What it did: nothing.** `raw.ghcn_daily` has the same 36 snapshots, 35 data files and 32
+  delete files as before, and it still crosses the threshold. "delete files removed 32" is the
+  number of delete files before the rewrite, not the number removed. The rewrite returns a
+  `removed_delete_files_count` of its own, which the command does not print.
+- **Why:** each of the 32 partitions with a delete file holds one data file, and the rewrite runs
+  with `min_input_files => 2`. In a throwaway warehouse with three single-file partitions, two of
+  them with deletes, `min_input_files => 2` rewrote nothing. `min_input_files => 1` removed both
+  delete files, but it also rewrote the partition that had none (3 files rewritten, 2 written).
+- These single-file partitions come from the hand-run `DELETE`. A sync that changes rows writes
+  the new row versions as a new data file in the same partition, so a partition with deletes
+  from the sync should hold two or more files. That is expected from how merge-on-read works,
+  not tested here.
+- Before the fix in this round, the same command failed with a `BinderException` on
+  `fct_station_month`, because `iceberg_files` has no `partition` column for a table without
+  partitions.
+- On `lakehouse_full`, the same check (`needs_compaction`, run on its own) finds nothing to do:
+  265 data files, one per partition, and no delete files.
+
+## Not measured
+
+- A dbt build over the full history.
+- A run that outlasts the one-hour storage credentials.
+- Memory between samples, which were 10 to 13 seconds apart.
+- How much of each load's time is the network to NOAA's bucket and how much is DuckDB.

@@ -53,6 +53,13 @@ def test_scope_limits_what_can_be_deleted(con):
     assert actions == {2: "delete"}  # 3 is outside the scope and untouched
 
 
+def test_scope_with_a_top_level_or_still_counts_only_live_rows(con):
+    counts, _ = changes(
+        con, "SELECT * FROM (VALUES (1, 10, NULL)) s(id, v, flag)", scope="id = 4 OR id = 1"
+    )
+    assert counts.live_rows == 1  # row 4 is marked deleted
+
+
 def test_running_twice_replaces_the_changes_table(con):
     source = "SELECT * FROM (VALUES (9, 90, NULL)) s(id, v, flag)"
     changes(con, source)
@@ -68,6 +75,7 @@ def test_running_twice_replaces_the_changes_table(con):
         ("SELECT * FROM (VALUES (1, 1, NULL), (1, 2, NULL)) s(id, v, flag)", None, "duplicate"),
         ("SELECT * FROM (VALUES (1, 1, NULL)) s(id, v, flag) WHERE false", None, "empty"),
         ("SELECT 1 AS wrong", None, "id"),
+        ("SELECT * FROM (VALUES (1, 1, NULL), (NULL, 1, NULL)) s(id, v, flag)", None, "null"),
     ],
 )
 def test_validate_source_rejects(con, source_sql, scope, fragment):

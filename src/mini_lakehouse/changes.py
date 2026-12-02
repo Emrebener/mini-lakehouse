@@ -45,6 +45,12 @@ def validate_source(
         rows = con.execute(f"SELECT count(*) FROM ({source_sql}) AS s").fetchone()[0]
         if rows == 0:
             raise SourceError(f"{label}: the source is empty")
+        any_null = " OR ".join(f"{_q(k)} IS NULL" for k in key)
+        nulls = con.execute(
+            f"SELECT count(*) FROM ({source_sql}) AS s WHERE {any_null}"
+        ).fetchone()[0]
+        if nulls:
+            raise SourceError(f"{label}: {nulls} source rows have a null key")
         distinct = con.execute(
             f"SELECT count(*) FROM (SELECT DISTINCT {keys} FROM ({source_sql}) AS s)"
         ).fetchone()[0]
@@ -78,7 +84,7 @@ def compute_changes(
 
     Compared columns hold the source values, so they are NULL on 'delete' rows.
     """
-    where = f"WHERE {scope}" if scope else ""
+    where = f"WHERE ({scope})" if scope else ""
     scoped = f"SELECT {_cols([*key, *compared])}, _deleted_at FROM {target} {where}"
     on = " AND ".join(f"s.{_q(k)} = t.{_q(k)}" for k in key)
     differs = " OR ".join(f"s.{_q(c)} IS DISTINCT FROM t.{_q(c)}" for c in compared) or "false"

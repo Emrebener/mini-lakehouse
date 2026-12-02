@@ -128,6 +128,9 @@ their `_updated_at` stamps.
 - In `dbt_project.yml` and `catalogs.yml`, anything that varies comes from `env_var`, never `var`.
   `persist_docs` and `grants` stay off.
 - `macros/generate_schema_name.sql` keeps the schemas exactly `staging` and `marts`.
+- dbt-oss 2.0.11 stores a BIGINT expression as a 32-bit INTEGER column (spec 17, M3), so the
+  models cast to `integer`, which is what is stored. Whether a dbt model can store a 64-bit
+  column at all was not checked.
 - Generic test inputs use the `arguments:` key. The custom test `is_between` is in `tests/generic/`.
 
 **Python-to-dbt lineage depends on matching keys.** The dbt source `raw` in
@@ -177,7 +180,8 @@ file is rendered by Compose from `.env` (`configs:` in `compose.yaml`), so no se
 
 ## Testing conventions
 
-- Unit tests need no services and no network. Integration tests carry
+- Unit tests need no services and no network (once DuckDB's `httpfs` is in its extension cache:
+  `test_changes.py` installs it; CI installs it first). Integration tests carry
   `pytestmark = pytest.mark.integration` and need `make up`.
 - No test reads NOAA. `tests/support/ghcn_fixture.py` writes a NOAA-layout source into `tmp_path`
   (Parquet with NOAA's seven in-file columns; `ELEMENT` and `YEAR` exist only in the path) and

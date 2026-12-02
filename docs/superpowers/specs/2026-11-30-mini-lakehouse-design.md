@@ -764,6 +764,12 @@ out. Numbers come from [docs/measurements.md](../../measurements.md).
 - **R22** (54b29c0): the difference marts compare their result with the mart's live rows only
   (`where not _is_deleted`). The merge and the tombstone delete are two commits, and a run that
   dies between them must not make the next run delete a live row.
+- **M3** (final review): dbt-oss 2.0.11 stores a BIGINT expression as a 32-bit INTEGER column:
+  `stg_ghcn__observations.value` (RAW's `data_value` is BIGINT) and
+  `fct_station_month.total_snow_mm` were INTEGER in the catalog although the models cast to
+  BIGINT. GHCN's values fit (at most 99,980). The models now cast to INTEGER, and
+  `test_dbt_marts.py::test_dbt_stores_bigint_results_as_32_bit_integers` fails if a dbt-oss
+  version keeps BIGINT. Where the narrowing happens was not traced.
 - **F2** (final review): plain `dbt` stops at parse. `dbt_env` sets `MINI_LAKEHOUSE_DBT_ENV=1`,
   and `catalogs.yml` raises a compiler error naming `uv run python -m mini_lakehouse.dbt_runtime`
   without it; its warehouse and endpoint have no defaults. Before, `uv run dbt build` in

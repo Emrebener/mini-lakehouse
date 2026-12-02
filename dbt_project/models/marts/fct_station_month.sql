@@ -34,7 +34,9 @@ new as (
         cast(avg(tmax_c) as double) as avg_tmax_c,
         cast(avg(tmin_c) as double) as avg_tmin_c,
         cast(sum(prcp_mm) as double) as total_prcp_mm,
-        cast(sum(snow_mm) as bigint) as total_snow_mm,
+        -- sum() gives a HUGEINT, which Iceberg lacks. A BIGINT would be stored as a 32-bit
+        -- INTEGER anyway (dbt-oss 2.0.11, spec 17, M3).
+        cast(sum(snow_mm) as integer) as total_snow_mm,
         count(tmax_c) as days_with_tmax,
         count(tmin_c) as days_with_tmin,
         count(prcp_mm) as days_with_prcp,

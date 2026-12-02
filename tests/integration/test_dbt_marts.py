@@ -258,3 +258,20 @@ def test_the_month_fact_ignores_a_leftover_daily_tombstone(lake, src, test_setti
     build(test_settings, "fct_station_month")
     month = f"SELECT count(*) FROM {MONTH} WHERE station_month_id = '{B}|2025-01-01'"
     assert connect(test_settings).execute(month).fetchone() == (0,)
+
+
+def test_dbt_stores_bigint_results_as_32_bit_integers(lake, src, test_settings):
+    # dbt-oss 2.0.11 created these BIGINT and HUGEINT expressions as INTEGER columns. GHCN's
+    # values fit (largest data_value 99,980; largest monthly snow 3,856 mm on 2024 to 2026), so
+    # the models say what is stored. A dbt-oss that keeps BIGINT fails this test.
+    load_raw(lake, src)
+    build(test_settings, "staging", "marts")
+    c = connect(test_settings)
+    types = {
+        (table, name): kind
+        for table in ("lake.staging.stg_ghcn__observations", MONTH)
+        for name, kind, *_ in c.execute(f"DESCRIBE {table}").fetchall()
+    }
+    assert types["lake.staging.stg_ghcn__observations", "value"] == "INTEGER"
+    assert types[MONTH, "total_snow_mm"] == "INTEGER"
+    assert c.execute("DESCRIBE lake.raw.ghcn_daily").fetchall()[3][:2] == ("data_value", "BIGINT")

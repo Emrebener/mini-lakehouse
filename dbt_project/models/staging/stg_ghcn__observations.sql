@@ -11,7 +11,9 @@ select
     station_id,
     obs_date,
     element,
-    data_value::bigint as value,
+    -- RAW holds a BIGINT, but dbt-oss 2.0.11 stores the column as a 32-bit INTEGER (spec 17, M3);
+    -- NOAA's values fit.
+    data_value::integer as value,
     m_flag as measurement_flag,
     q_flag as quality_flag,
     s_flag as source_flag,

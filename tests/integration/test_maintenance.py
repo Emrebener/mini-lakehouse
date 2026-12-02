@@ -1,7 +1,8 @@
 import pytest
 
+from mini_lakehouse import maintenance
 from mini_lakehouse.lakehouse import latest_snapshot_id
-from mini_lakehouse.maintenance import compact, needs_compaction
+from mini_lakehouse.maintenance import compact, compact_all, needs_compaction
 from tests.support.ghcn_fixture import BASE, CHANGED_2025, write_year
 
 from .conftest import sync_year
@@ -20,6 +21,7 @@ def test_compaction_keeps_the_rows_and_removes_delete_files(lake, src, tmp_path)
     assert needs_compaction(con, T, max_delete_files=1)
     result = compact(con, T, force=True)
     assert result.delete_files_before >= 1 and result.data_files_after >= 1
+    assert result.delete_files_after == 0
     assert con.execute(
         f"SELECT count(*) FROM iceberg_files({T}) WHERE content <> 0"
     ).fetchone() == (0,)
@@ -66,3 +68,55 @@ def test_an_unpartitioned_table_counts_as_one_partition(lake):
     result = compact(con, table, force=True)
     assert result.data_files_before == 22 and result.data_files_after == 1
     assert con.execute(f"SELECT count(*), sum(v) FROM {table}").fetchone() == (22, 253)
+
+
+def by_year_table(con, files_per_partition: int) -> str:
+    """lake.maint.by_year: six year partitions of `files_per_partition` small files each, and
+    one DELETE that leaves a delete file in every partition."""
+    table = "lake.maint.by_year"
+    con.execute("CREATE SCHEMA lake.maint")
+    con.execute(f"CREATE TABLE {table} (d DATE, v INT)")
+    con.execute(f"ALTER TABLE {table} SET PARTITIONED BY (year(d))")
+    for n in range(files_per_partition):
+        con.execute(
+            f"INSERT INTO {table} SELECT make_date(2000 + y::INT, 1, 1 + {n}), i::INT "
+            "FROM range(6) a(y), range(10) b(i)"
+        )
+    con.execute(f"DELETE FROM {table} WHERE v = 0 AND day(d) = 1")  # the first file of each
+    counts = con.execute(
+        f"SELECT count(*) FILTER (WHERE content = 0), count(*) FILTER (WHERE content <> 0) "
+        f"FROM iceberg_files({table})"
+    ).fetchone()
+    assert counts == (6 * files_per_partition, 6)  # more delete files than the threshold (5)
+    return table
+
+
+def run_job(con, monkeypatch, table: str) -> list[str]:
+    """What the weekly job does for `table`: its log lines."""
+    monkeypatch.setattr(maintenance, "MAINTAINED", (table,))
+    lines: list[str] = []
+    compact_all(con, log=lines.append)
+    return lines
+
+
+def test_single_file_partitions_keep_their_delete_files_and_report_no_work(lake, monkeypatch):
+    # The rewrite merges files within a partition; a lone file is never rewritten in DuckDB
+    # 2.0.1, so its delete files cannot be applied and must not trigger a run that does nothing.
+    con = lake
+    table = by_year_table(con, files_per_partition=1)
+    snapshot = latest_snapshot_id(con, table)
+    for _ in range(2):
+        assert run_job(con, monkeypatch, table) == [f"{table}: no compaction needed"]
+    assert latest_snapshot_id(con, table) == snapshot
+
+
+def test_compaction_reports_the_delete_files_left_after_the_rewrite(lake, monkeypatch):
+    con = lake
+    table = by_year_table(con, files_per_partition=2)
+    rows = con.execute(f"SELECT count(*) FROM {table}").fetchone()
+    [line] = run_job(con, monkeypatch, table)
+    assert line.startswith(f"{table}: data files 12 -> 6, delete files 6 -> 0, ")
+    assert con.execute(f"SELECT count(*) FROM {table}").fetchone() == rows
+    snapshot = latest_snapshot_id(con, table)
+    assert run_job(con, monkeypatch, table) == [f"{table}: no compaction needed"]
+    assert latest_snapshot_id(con, table) == snapshot

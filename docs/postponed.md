@@ -108,3 +108,9 @@ updates and deletes between two dates.
   has no STS, so engines would hold a long-lived storage key.
 - **Lakekeeper's built-in SQL console.** It needs vended credentials (now available) and a CORS
   policy on the bucket. Not tried.
+- **Compacting a lone data file with delete files.** DuckDB 2.0.1's `iceberg_rewrite_data_files`
+  picks files by size only, so a partition with one data file keeps its delete files. Reads stay
+  correct (merge-on-read applies them); `needs_compaction` does not count them, so the weekly
+  job does not run for nothing. Run on 2026-12-02 in a throwaway warehouse; the extension's
+  source gained `delete_file_threshold` and `delete_ratio_threshold` on 2026-11-26, after the
+  build that DuckDB 2.0.1 installs (2026-11-18), which rejects both.

@@ -22,39 +22,67 @@ MAINTAINED = (
 )
 
 
+# The size band of DuckDB 2.0.1's rewrite for its default 512 MiB target file size: a data file
+# below 75% of the target or above 180% of it is a candidate, and a partition is rewritten when
+# it holds at least `min_input_files` candidates or one oversized file (duckdb-iceberg's
+# rewrite_data_files_planner.cpp). Delete files play no part in that choice. `compact` passes
+# these bounds, so `needs_compaction` judges by the same numbers what a rewrite would touch.
+REWRITE_MIN_FILE_BYTES = 512 * 1024 * 1024 * 3 // 4
+REWRITE_MAX_FILE_BYTES = 512 * 1024 * 1024 * 9 // 5
+SMALL_FILE_BYTES = 16 * 1024 * 1024
+
+
 @dataclass(frozen=True)
 class CompactionResult:
     table: str
     data_files_before: int
     delete_files_before: int
     data_files_after: int
+    delete_files_after: int
     bytes_rewritten: int
 
 
-def _file_counts(
-    con: duckdb.DuckDBPyConnection, table: str, small_file_bytes: int
-) -> tuple[int, int, int]:
-    """(data files, delete files, mergeable small data files).
+@dataclass(frozen=True)
+class FileCounts:
+    data_files: int
+    delete_files: int
+    # Delete files in partitions a rewrite would rewrite, so the rewrite can apply them.
+    actionable_delete_files: int
+    # Small data files that share their partition with another small data file.
+    mergeable_small_files: int
 
-    A small file is mergeable when another small data file shares its partition (same spec id
-    and partition value): the rewrite merges files within a partition only, so a lone small
-    file in its partition can never be compacted away. An unpartitioned table is one partition:
-    iceberg_files then has no `partition` column at all.
+
+def _file_counts(
+    con: duckdb.DuckDBPyConnection, table: str, small_file_bytes: int = SMALL_FILE_BYTES
+) -> FileCounts:
+    """Count a table's files by what compaction can do with them.
+
+    The rewrite works within a partition (same spec id and partition value). A lone small file
+    can never be merged away, and a lone data file is never rewritten, so the delete files
+    beside it stay: reads still apply them (merge-on-read), but no rewrite removes them. An
+    unpartitioned table is one partition: iceberg_files then has no `partition` column at all.
     """
     columns = {
         row[0] for row in con.execute(f"DESCRIBE SELECT * FROM iceberg_files({table})").fetchall()
     }
     partition = "partition" if "partition" in columns else "NULL AS partition"
-    return con.execute(
+    row = con.execute(
         f"WITH files AS (SELECT content, spec_id, {partition}, file_size_in_bytes "
         f"FROM iceberg_files({table})), "
-        "small AS (SELECT count(*) AS n FROM files WHERE content = 0 AND file_size_in_bytes < ? "
-        "GROUP BY spec_id, partition HAVING count(*) >= 2) "
-        "SELECT (SELECT count(*) FROM files WHERE content = 0), "
-        "(SELECT count(*) FROM files WHERE content <> 0), "
-        "(SELECT coalesce(sum(n), 0) FROM small)",
-        [small_file_bytes],
+        "parts AS (SELECT "
+        "count(*) FILTER (WHERE content = 0) AS data_files, "
+        "count(*) FILTER (WHERE content <> 0) AS delete_files, "
+        "count(*) FILTER (WHERE content = 0 AND file_size_in_bytes < $small) AS small, "
+        "count(*) FILTER (WHERE content = 0 "
+        "AND (file_size_in_bytes < $min OR file_size_in_bytes > $max)) AS candidates, "
+        "count(*) FILTER (WHERE content = 0 AND file_size_in_bytes > $max) AS oversized "
+        "FROM files GROUP BY spec_id, partition) "
+        "SELECT coalesce(sum(data_files), 0), coalesce(sum(delete_files), 0), "
+        "coalesce(sum(delete_files) FILTER (WHERE candidates >= 2 OR oversized >= 1), 0), "
+        "coalesce(sum(small) FILTER (WHERE small >= 2), 0) FROM parts",
+        {"small": small_file_bytes, "min": REWRITE_MIN_FILE_BYTES, "max": REWRITE_MAX_FILE_BYTES},
     ).fetchone()
+    return FileCounts(*(int(value) for value in row))
 
 
 def needs_compaction(
@@ -63,11 +91,16 @@ def needs_compaction(
     *,
     max_delete_files: int = 5,
     max_small_files: int = 20,
-    small_file_bytes: int = 16 * 1024 * 1024,
+    small_file_bytes: int = SMALL_FILE_BYTES,
 ) -> bool:
-    """True when the table has more delete files, or more small data files, than allowed."""
-    _, delete_files, small_files = _file_counts(con, table, small_file_bytes)
-    return delete_files > max_delete_files or small_files > max_small_files
+    """True when a rewrite could apply more delete files, or merge more small data files, than
+    allowed. Delete files no rewrite can reach do not count: they would trigger a run that
+    changes nothing, every time."""
+    counts = _file_counts(con, table, small_file_bytes)
+    return (
+        counts.actionable_delete_files > max_delete_files
+        or counts.mergeable_small_files > max_small_files
+    )
 
 
 def compact(
@@ -79,14 +112,24 @@ def compact(
     """
     if not force and not needs_compaction(con, table):
         return None
-    data_before, delete_before, _ = _file_counts(con, table, 0)
-    options = "min_input_files => 2" + (", rewrite_all => true" if force else "")
+    before = _file_counts(con, table)
+    options = (
+        f"min_input_files => 2, min_file_size_bytes => {REWRITE_MIN_FILE_BYTES}, "
+        f"max_file_size_bytes => {REWRITE_MAX_FILE_BYTES}"
+    ) + (", rewrite_all => true" if force else "")
     cursor = con.execute(f"CALL iceberg_rewrite_data_files('{table}', {options})")
     columns = [column[0] for column in cursor.description]
     bytes_index = columns.index("rewritten_bytes_count")
     bytes_rewritten = sum(row[bytes_index] or 0 for row in cursor.fetchall())
-    data_after, _, _ = _file_counts(con, table, 0)
-    return CompactionResult(table, data_before, delete_before, data_after, bytes_rewritten)
+    after = _file_counts(con, table)  # measured, not taken from the rewrite's own report
+    return CompactionResult(
+        table,
+        before.data_files,
+        before.delete_files,
+        after.data_files,
+        after.delete_files,
+        bytes_rewritten,
+    )
 
 
 def _exists(con: duckdb.DuckDBPyConnection, table: str) -> bool:
@@ -116,7 +159,7 @@ def compact_all(
             continue
         log(
             f"{table}: data files {result.data_files_before} -> {result.data_files_after}, "
-            f"delete files removed {result.delete_files_before}, "
+            f"delete files {result.delete_files_before} -> {result.delete_files_after}, "
             f"{result.bytes_rewritten} bytes rewritten"
         )
         results.append(result)

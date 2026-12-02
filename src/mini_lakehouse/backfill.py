@@ -5,7 +5,11 @@ year without files except the current one, so one partition range from 1750 cann
 This lists the years that have files, splits them into runs of consecutive years, and launches
 `raw/ghcn_daily` over each run as `make backfill` does. It stops at the first run that fails.
 
-    python -m mini_lakehouse.backfill [--dry-run]
+It refuses the main warehouse unless `--into-main` is given: dbt builds STAGING and MARTS from
+all of its RAW, and the full history there (3.26 billion rows) would go through dbt's slow merge
+path on the next build.
+
+    python -m mini_lakehouse.backfill [--dry-run] [--into-main]
 """
 
 import argparse
@@ -17,10 +21,20 @@ from pathlib import Path
 
 import duckdb
 
-from mini_lakehouse.settings import REPO_ROOT, Settings
+from mini_lakehouse.settings import MAIN_WAREHOUSE, REPO_ROOT, Settings
 from mini_lakehouse.source import FIRST_YEAR, GhcnSource
 
 DG = Path(sys.executable).parent / "dg"
+
+INTO_MAIN_REFUSED = f"""\
+Not loading the full history into `{MAIN_WAREHOUSE}`, the main warehouse.
+dbt builds STAGING and MARTS from all of its RAW: the next `make load` or daily refresh would
+merge about 3.26 billion rows through the slow path. Load it into a second warehouse:
+
+    make warehouse NAME=lakehouse_full
+    make backfill-all WAREHOUSE=lakehouse_full
+
+To load it into the main warehouse anyway: make backfill-all ARGS=--into-main"""
 
 
 def contiguous_ranges(years: Iterable[int]) -> list[tuple[int, int]]:
@@ -68,8 +82,17 @@ def main(argv: Sequence[str]) -> int:
     parser.add_argument(
         "--dry-run", action="store_true", help="print the ranges and launch nothing"
     )
+    parser.add_argument(
+        "--into-main",
+        action="store_true",
+        help=f"allow the main warehouse, {MAIN_WAREHOUSE} (refused by default)",
+    )
     args = parser.parse_args(argv)
-    source = GhcnSource(Settings.from_env().source_root)
+    settings = Settings.from_env()
+    if settings.warehouse == MAIN_WAREHOUSE and not (args.into_main or args.dry_run):
+        print(INTO_MAIN_REFUSED, file=sys.stderr)
+        return 2
+    source = GhcnSource(settings.source_root)
     ranges = plan(source, last_year=datetime.now(UTC).year)
     years = sum(last - first + 1 for first, last in ranges)
     listed = ", ".join(f"{first}...{last}" for first, last in ranges)

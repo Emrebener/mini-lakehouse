@@ -3,6 +3,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+# The warehouse that `make up` creates, and that dbt builds STAGING and MARTS in.
+MAIN_WAREHOUSE = "lakehouse"
 
 
 @dataclass(frozen=True)
@@ -26,7 +28,9 @@ class Settings:
         env = os.environ
         return cls(
             catalog_uri=env.get("LAKEHOUSE_CATALOG_URI", "http://localhost:8181/catalog"),
-            warehouse=env.get("LAKEHOUSE_WAREHOUSE", "lakehouse"),
+            # Empty counts as unset, as in the Makefile, so it cannot slip past the backfill's
+            # refusal of the main warehouse.
+            warehouse=env.get("LAKEHOUSE_WAREHOUSE") or MAIN_WAREHOUSE,
             source_root=env.get("GHCN_SOURCE_ROOT", "s3://noaa-ghcn-pds"),
             memory_limit=env.get("LAKEHOUSE_MEMORY_LIMIT", "3GB"),
             # DuckDB threads, in Python and in dbt. Each thread holds memory that cannot spill: at

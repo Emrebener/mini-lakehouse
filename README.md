@@ -180,10 +180,11 @@ The table as it was before a change stays readable by snapshot ID
   storage credential, which `scripts/lakekeeper_setup.sh` registers once from `.env`. Lakekeeper
   uses it to ask SeaweedFS's STS for credentials and to write each commit's metadata file (an
   expiry, which writes no file from DuckDB's side, still added one:
-  [measurements](docs/measurements.md#checks-made-while-writing-the-docs)). The one other reader of
-  the key is the integration tests' helper `create_warehouse` (`tests/integration/conftest.py`),
-  which reads it from `.env` to register throwaway warehouses; exercise 0 in
-  [EXERCISES.md](EXERCISES.md) uses the same helper. No engine is given the key.
+  [measurements](docs/measurements.md#checks-made-while-writing-the-docs)). The same script
+  registers every other warehouse with that key: `make warehouse NAME=...` runs it in Compose,
+  and the integration tests' helper `create_warehouse` (`tests/integration/conftest.py`) runs it
+  on the host with the key read from `.env`, for their throwaway warehouses. No engine is given
+  the key.
 - **DuckDB attaches with no storage settings at all,** in the sync (`lakehouse.connect`,
   `AUTHORIZATION_TYPE 'none'`) and in dbt (`dbt_project/catalogs.yml`, `VENDED_CREDENTIALS`).
   When it loads a table, Lakekeeper asks SeaweedFS's STS for temporary credentials and returns
@@ -223,7 +224,7 @@ data on 2026-12-02, on a busy desktop machine.
 | **DuckDB at a 3GB memory limit and 4 threads,** in Python and in dbt. | Each thread holds memory that cannot spill to disk. | dbt's `unique` test on `fct_daily_weather` (34.8M keys) at 3GB: 6 threads ran out of memory in 3 of 4 runs, 4 threads passed 4 of 4. | measurements; `test_dbt_runtime.py::test_dbt_uses_the_configured_threads_and_memory_limit` |
 | **One writer at a time.** | The dbt models read RAW past a timestamp watermark. Overlapping writers could commit an older stamp after a newer one was read, and those rows would be skipped. | Reasoning, not measured. Every writing path takes a lock file on the host, and Dagster runs one run at a time. | spec 8.6; `tests/unit/test_writer_lock.py`, `test_definitions.py::test_instance_allows_one_run_at_a_time` |
 | **Compact a partition only when its deletes or small files cost reads:** 10% of its rows deleted, 100 delete files, or more than 100 small files to merge. | Every rewrite leaves the replaced files behind, and DuckDB's rewrite cannot be limited to the partition that needs it. | The one-time rewrite of two tables into year partitions added 847,142,452 bytes. A round over the two years the daily refresh changes would copy 786,607,728 bytes (computed from file sizes, see [Known limitations](#known-limitations)). | measurements; `tests/unit/test_maintenance.py`, `tests/integration/test_maintenance.py` |
-| **The full history in its own warehouse.** | dbt reads all of RAW. In the main warehouse, the next build would merge 31 times the default rows, the slow path, and STAGING and MARTS are promised for the default years only. | 3,260,473,317 rows, 10.0 GB, loaded in 48 min, in two runs launched by hand over the two ranges that `make backfill-all` plans. The command itself ran end to end only on test data. | measurements; `tests/integration/test_backfill.py` |
+| **The full history in its own warehouse.** `make warehouse NAME=lakehouse_full`, then `make backfill-all WAREHOUSE=lakehouse_full`; the command refuses the main warehouse without `ARGS=--into-main`, and a second warehouse's runs go to a Dagster instance of its own (`.dagster_homes/<name>`). | dbt reads all of RAW. In the main warehouse, the next build would merge 31 times the default rows, the slow path, and STAGING and MARTS are promised for the default years only. | 3,260,473,317 rows, 10.0 GB, loaded in 48 min, in two runs launched by hand over the two ranges that `make backfill-all` plans, before these commands existed. The command itself ran end to end only on test data. | measurements; `tests/integration/test_backfill.py`, `tests/unit/test_backfill.py` |
 
 Smaller decisions, each with a test:
 
@@ -315,8 +316,9 @@ Other limitations:
 | `make up` | Starts the services and waits until they are healthy, then bootstraps the catalog and creates the `lakehouse` warehouse. Safe to run twice. |
 | `make down` | Stops the services. The data volumes stay. |
 | `make load` | Syncs 2024 to the current year and the four reference tables into RAW, then builds every dbt model |
-| `make backfill YEARS=1990...1999` | Syncs a range of years into RAW, in one run |
-| `make backfill-all` | Syncs every year NOAA publishes, one run per range of consecutive years. `ARGS=--dry-run` prints the plan. |
+| `make warehouse NAME=lakehouse_full` | Creates a second warehouse, with the same settings as `lakehouse` and its own folder in the bucket (`lakehouse_full/`). Safe to run twice. |
+| `make backfill YEARS=1990...1999` | Syncs a range of years into RAW, in one run. dbt builds STAGING and MARTS from all of the main warehouse's RAW, so a few years are fine there, but large ranges belong in a second warehouse: add `WAREHOUSE=lakehouse_full`. |
+| `make backfill-all WAREHOUSE=lakehouse_full` | Syncs every year NOAA publishes, one run per range of consecutive years. It refuses the main warehouse unless `ARGS=--into-main` is given: the full history there would go through dbt's slow merge on the next build. `ARGS=--dry-run` prints the plan. |
 | `make full-refresh` | Rebuilds every dbt model from scratch, for example after a large backfill: a first build is a plain insert, and merging is slow per row. dbt builds each model into a new table, swaps it in by renaming, and drops the old table: the model's snapshot history starts again, and the old files stay in the store. Run so far only on the test fixture, not on the default years ([measurements](docs/measurements.md#dbt-build---full-refresh-on-the-test-fixture)). |
 | `make compact` | Compacts the tables that have a partition past a threshold (see [Known limitations](#known-limitations)) and prints why. `ARGS=--all` compacts every maintained table. |
 | `uv run python -m mini_lakehouse.dbt_runtime <dbt args>` | Runs dbt, e.g. `build --select stg_ghcn__stations`: with DuckDB 2.0.1, in UTC, under the writer lock. Plain `dbt` stops at parse with a message saying to use this. |

@@ -39,8 +39,10 @@ make test-integration      # needs `make up`; runs in a throwaway warehouse, nev
 uv run pytest tests/integration/test_sync.py::test_unchanged_source_writes_nothing -m integration
 
 make load                  # NOAA 2024..current year + reference tables into RAW, then dbt build
-make backfill YEARS=1990...1999
-make backfill-all          # every year NOAA publishes, one run per range; ARGS=--dry-run plans only
+make warehouse NAME=lakehouse_full   # a second warehouse (scripts/lakekeeper_setup.sh NAME)
+make backfill YEARS=1990...1999      # WAREHOUSE=name for a second warehouse
+make backfill-all WAREHOUSE=lakehouse_full   # every year NOAA publishes, one run per range;
+                           # refuses `lakehouse` without ARGS=--into-main; ARGS=--dry-run plans only
 make full-refresh          # dbt build --full-refresh, under the writer lock
 make compact               # compaction where needed; ARGS=--all forces every maintained table
 make dev                   # Dagster UI on http://127.0.0.1:3000 with .dagster_home
@@ -50,7 +52,9 @@ uv run python -m mini_lakehouse.dbt_runtime build --select stg_ghcn__stations   
 ```
 
 `make load`, `make backfill`, `make backfill-all` and `make dev` set `DAGSTER_HOME` to
-`.dagster_home`; run history lives there (git-ignored, except `dagster.yaml`). Warnings from inside
+`.dagster_home`; run history lives there (git-ignored, except `dagster.yaml`). For a warehouse
+other than `lakehouse`, the backfill targets use `.dagster_homes/<warehouse>` instead, with a copy
+of the same `dagster.yaml`, so the main instance's partitions keep matching the main warehouse. Warnings from inside
 `dagster`, `dagster_dbt` and `sqlglot` during the integration tests are expected.
 
 ## Architecture: the parts that span several files
@@ -179,8 +183,8 @@ file is rendered by Compose from `.env` (`configs:` in `compose.yaml`), so no se
   `GHCN_SOURCE_ROOT=/nonexistent` so a test that used the real source would fail.
 - `BASE` and `CHANGED_2025` in the fixture define every expected count. `CHANGED_2025` corrects one
   value, withdraws two rows and adds one.
-- **The test warehouse:** the session fixture `test_settings` creates `test_<8 hex>` through
-  Lakekeeper's management API (`create_warehouse`, same body as `scripts/lakekeeper_setup.sh`),
+- **The test warehouse:** the session fixture `test_settings` creates `test_<8 hex>` with
+  `create_warehouse`, which runs `scripts/lakekeeper_setup.sh <name>` on the host,
   with its own lock file and `max_delete_share=1.0`, and deletes it at the end. The `lake` fixture
   drops every table first, so each test starts empty. The real `lakehouse` warehouse is never
   touched. Dropped tables and deleted warehouses leave their files in the bucket.

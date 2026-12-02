@@ -27,3 +27,17 @@ def test_setup_env_keeps_existing_secrets(tmp_path):
     run()
     assert env_file.read_text() == first
     assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+
+
+def test_lakekeeper_setup_rejects_a_warehouse_name_it_cannot_quote():
+    # The name goes into a grep pattern, a JSON body and a bucket prefix. Checked before any
+    # request: the URL below is never contacted.
+    result = subprocess.run(
+        ["sh", str(REPO_ROOT / "scripts/lakekeeper_setup.sh"), 'x", "evil": "1'],
+        env={**os.environ, "LAKEKEEPER_URL": "http://127.0.0.1:1"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert "warehouse name must be" in result.stderr

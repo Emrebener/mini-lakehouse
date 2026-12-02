@@ -288,7 +288,11 @@ LAKEHOUSE_WAREHOUSE=lakehouse_full DAGSTER_HOME=$PWD/.tmp/dagster_home_full \
 
 `.tmp/dagster_home_full` held a copy of `.dagster_home/dagster.yaml`. The second command ran from
 05:24:03 to 06:12:11 UTC; the step took 47 min 46 s. `make backfill-all` launches the same two
-ranges, but into whatever `LAKEHOUSE_WAREHOUSE` names and always with the main Dagster instance.
+ranges. At the time it took the warehouse from `LAKEHOUSE_WAREHOUSE` and always used the main
+Dagster instance; since the final review, `make warehouse NAME=lakehouse_full` and
+`make backfill-all WAREHOUSE=lakehouse_full` do what was done here by hand (the instance is
+`.dagster_homes/lakehouse_full`), and the command refuses the main warehouse without
+`ARGS=--into-main`. Not run again over NOAA's history.
 
 | | |
 |---|---|

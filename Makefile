@@ -1,6 +1,19 @@
-.PHONY: setup up down lint test test-integration dev load backfill backfill-all full-refresh compact
+.PHONY: setup up down warehouse lint test test-integration dev load backfill backfill-all full-refresh compact
 
 CURRENT_YEAR := $(shell date -u +%Y)
+
+# The warehouse that `backfill` and `backfill-all` write to: WAREHOUSE=..., else
+# LAKEHOUSE_WAREHOUSE from the environment, else the main one. A warehouse other than the main
+# one records its runs in a Dagster instance of its own, so the main instance's partitions keep
+# saying what the main warehouse holds.
+WAREHOUSE ?= $(or $(LAKEHOUSE_WAREHOUSE),lakehouse)
+ifeq ($(WAREHOUSE),lakehouse)
+BACKFILL_HOME := $(PWD)/.dagster_home
+PREPARE_HOME := true
+else
+BACKFILL_HOME := $(PWD)/.dagster_homes/$(WAREHOUSE)
+PREPARE_HOME := mkdir -p $(BACKFILL_HOME) && cp .dagster_home/dagster.yaml $(BACKFILL_HOME)/dagster.yaml
+endif
 
 setup:
 	bash scripts/setup_env.sh
@@ -16,6 +29,12 @@ up:
 
 down:
 	docker compose down
+
+# A second warehouse, with the same request body as the main one and its own bucket prefix:
+# make warehouse NAME=lakehouse_full. Safe to run twice.
+warehouse:
+	@test -n "$(NAME)" || { echo "Usage: make warehouse NAME=lakehouse_full"; exit 1; }
+	docker compose run --rm -T lakekeeper-setup $(NAME)
 
 lint:
 	uv run ruff check .
@@ -39,16 +58,21 @@ load:
 	DAGSTER_HOME=$(PWD)/.dagster_home uv run dg launch --assets raw/ghcn_stations,raw/ghcn_countries,raw/ghcn_states,raw/ghcn_elements
 	DAGSTER_HOME=$(PWD)/.dagster_home uv run dg launch --assets group:transform
 
-# Any range of years into RAW, in one run: make backfill YEARS=1990...1999
+# Any range of years into RAW, in one run: make backfill YEARS=1990...1999 [WAREHOUSE=...].
+# dbt builds STAGING and MARTS from all of the main warehouse's RAW, so large ranges belong in a
+# second warehouse (make warehouse).
 backfill:
-	@test -n "$(YEARS)" || { echo "Usage: make backfill YEARS=1990...1999"; exit 1; }
-	DAGSTER_HOME=$(PWD)/.dagster_home uv run dg launch --assets raw/ghcn_daily --partition-range "$(YEARS)"
+	@test -n "$(YEARS)" || { echo "Usage: make backfill YEARS=1990...1999 [WAREHOUSE=name]"; exit 1; }
+	@$(PREPARE_HOME)
+	LAKEHOUSE_WAREHOUSE=$(WAREHOUSE) DAGSTER_HOME=$(BACKFILL_HOME) uv run dg launch --assets raw/ghcn_daily --partition-range "$(YEARS)"
 
 # The full history: every year NOAA publishes, one run per range of consecutive years (NOAA has
-# no files for 1751 to 1762, and a range over a past year without files fails).
-# ARGS=--dry-run lists the ranges and launches nothing.
+# no files for 1751 to 1762, and a range over a past year without files fails). It refuses the
+# main warehouse unless ARGS=--into-main: make warehouse NAME=lakehouse_full, then
+# make backfill-all WAREHOUSE=lakehouse_full. ARGS=--dry-run lists the ranges and launches nothing.
 backfill-all:
-	DAGSTER_HOME=$(PWD)/.dagster_home uv run python -m mini_lakehouse.backfill $(ARGS)
+	@$(PREPARE_HOME)
+	LAKEHOUSE_WAREHOUSE=$(WAREHOUSE) DAGSTER_HOME=$(BACKFILL_HOME) uv run python -m mini_lakehouse.backfill $(ARGS)
 
 # Rebuild every dbt model from scratch, e.g. after a large backfill: merging is slow per row.
 full-refresh:

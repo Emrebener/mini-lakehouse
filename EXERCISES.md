@@ -12,11 +12,11 @@ The commands use `env NAME=value command`, which works in bash, zsh and fish.
 
 ## 0. A practice warehouse
 
-Create a second warehouse with the integration tests' own helper, and a small source in NOAA's
-layout with the tests' fixture: two stations, 2024 and 2025, and trimmed real reference files.
+Create a second warehouse, and a small source in NOAA's layout with the tests' fixture: two
+stations, 2024 and 2025, and trimmed real reference files.
 
 ```bash
-uv run python -c "from tests.integration.conftest import create_warehouse; create_warehouse('practice')"
+make warehouse NAME=practice
 uv run python -c "from pathlib import Path; from tests.support.ghcn_fixture import make_source; make_source(Path('.tmp/fixture'))"
 mkdir -p .tmp/dagster_practice && cp .dagster_home/dagster.yaml .tmp/dagster_practice/
 ```

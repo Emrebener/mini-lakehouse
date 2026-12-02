@@ -1,5 +1,7 @@
 import dataclasses
 import json
+import os
+import subprocess
 import urllib.request
 import uuid
 
@@ -47,39 +49,24 @@ def store_credentials() -> tuple[str, str]:
     return values["SEAWEED_ACCESS_KEY"], values["SEAWEED_SECRET_KEY"]
 
 
-PROJECT_ID = "00000000-0000-0000-0000-000000000000"
 SYSTEM_SCHEMAS = ("information_schema", "main", "pg_catalog")
 
 
 def create_warehouse(name: str) -> None:
-    """Create a warehouse like scripts/lakekeeper_setup.sh does, with its own key prefix."""
+    """Create a warehouse with scripts/lakekeeper_setup.sh, run on the host as `make warehouse`
+    runs it in Compose. Its files go under the bucket prefix `<name>/`."""
     access_key, secret_key = store_credentials()
-    management(
-        "/management/v1/warehouse",
-        "POST",
-        {
-            "warehouse-name": name,
-            "project-id": PROJECT_ID,
-            "storage-profile": {
-                "type": "s3",
-                "bucket": "lakehouse",
-                "key-prefix": name,
-                "endpoint": "http://seaweedfs.localhost:8333",
-                "sts-endpoint": "http://seaweedfs.localhost:8333",
-                "region": "local",
-                "path-style-access": True,
-                "flavor": "s3-compat",
-                "sts-enabled": True,
-                "remote-signing-enabled": False,
-            },
-            "storage-credential": {
-                "type": "s3",
-                "credential-type": "access-key",
-                "aws-access-key-id": access_key,
-                "aws-secret-access-key": secret_key,
-            },
-            "delete-profile": {"type": "hard"},
+    subprocess.run(
+        ["sh", str(REPO_ROOT / "scripts" / "lakekeeper_setup.sh"), name],
+        env={
+            "PATH": os.environ["PATH"],
+            "LAKEKEEPER_URL": MANAGEMENT_URL,
+            "SEAWEED_ACCESS_KEY": access_key,
+            "SEAWEED_SECRET_KEY": secret_key,
         },
+        check=True,
+        capture_output=True,
+        timeout=60,
     )
 
 

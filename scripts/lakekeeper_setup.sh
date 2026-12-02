@@ -1,11 +1,31 @@
 #!/bin/sh
-# One-shot job run by Compose (service lakekeeper-setup): bootstraps the catalog and creates
-# the `lakehouse` warehouse. Safe to run again: it looks before it acts.
+# Bootstraps the catalog and creates a warehouse. Safe to run again: it looks before it acts.
 # Bootstrapping accepts Lakekeeper's terms of use (Apache 2.0).
+#
+#   lakekeeper_setup.sh [NAME]
+#
+# NAME defaults to `lakehouse`, the main warehouse. Its files live under the bucket's
+# `warehouse/` prefix, as they always have; any other warehouse lives under `NAME/`.
+# Run by Compose (service lakekeeper-setup: `make up`, `make warehouse NAME=...`) and, on the
+# host, by the integration tests (LAKEKEEPER_URL=http://127.0.0.1:8181).
 set -eu
 
 LK="${LAKEKEEPER_URL:-http://lakekeeper:8181}"
 PROJECT=00000000-0000-0000-0000-000000000000
+NAME="${1:-lakehouse}"
+
+# The name goes into a grep pattern, a JSON body and a key prefix: keep it plain.
+case "$NAME" in
+    "" | *[!A-Za-z0-9_-]*)
+        echo "warehouse name must be letters, digits, '_' or '-': $NAME" >&2
+        exit 2
+        ;;
+esac
+if [ "$NAME" = lakehouse ]; then
+    PREFIX=warehouse
+else
+    PREFIX="$NAME"
+fi
 
 # Both of these are plain-string checks on compact-or-spaced JSON.
 if curl -fsS "$LK/management/v1/info" | grep -Eq '"bootstrapped": ?true'; then
@@ -17,22 +37,22 @@ else
         --data '{"accept-terms-of-use": true}'
 fi
 
-if curl -fsS "$LK/management/v1/warehouse" | grep -Eq '"name": ?"lakehouse"'; then
-    echo "warehouse lakehouse already exists"
+if curl -fsS "$LK/management/v1/warehouse" | grep -Eq "\"name\": ?\"$NAME\""; then
+    echo "warehouse $NAME already exists"
     exit 0
 fi
 
-echo "creating warehouse lakehouse"
+echo "creating warehouse $NAME"
 curl -fsS -X POST "$LK/management/v1/warehouse" \
     -H 'Content-Type: application/json' \
     --data @- <<JSON
 {
-  "warehouse-name": "lakehouse",
+  "warehouse-name": "$NAME",
   "project-id": "$PROJECT",
   "storage-profile": {
     "type": "s3",
     "bucket": "lakehouse",
-    "key-prefix": "warehouse",
+    "key-prefix": "$PREFIX",
     "endpoint": "http://seaweedfs.localhost:8333",
     "sts-endpoint": "http://seaweedfs.localhost:8333",
     "region": "local",

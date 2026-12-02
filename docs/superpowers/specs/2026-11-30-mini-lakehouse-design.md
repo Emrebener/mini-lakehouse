@@ -51,7 +51,9 @@ and inspectable:
    `make backfill-all`, because NOAA has no files for 1751 to 1762; the history went into a
    second warehouse. Section 17, R29. As of 2026-12-02 the command has run against NOAA only as a
    dry run; the measured full history was the same two ranges launched by hand, and the command
-   ran end to end only on test data.)
+   ran end to end only on test data. Since the final review, the command refuses the main
+   warehouse without `--into-main`: `make warehouse NAME=lakehouse_full`, then
+   `make backfill-all WAREHOUSE=lakehouse_full`. Section 17, F3.)
 
 ## 2. Goals, non-goals and anti-goals
 
@@ -737,6 +739,14 @@ out. Numbers come from [docs/measurements.md](../../measurements.md).
   Against NOAA it ran only as a dry run (it plans 1750 and 1763 to 2026); the measured full
   history was those two ranges launched by hand, and the command ran end to end only on test
   data (`tests/integration/test_backfill.py`).
+- **F3** (final review): `make backfill-all` refuses the main warehouse unless
+  `ARGS=--into-main` is given, and says how to use a second one. `make warehouse NAME=...` creates
+  one with `scripts/lakekeeper_setup.sh NAME`, which now takes the name (the main warehouse keeps
+  its `warehouse/` prefix, any other gets `NAME/`); the integration tests' `create_warehouse`
+  runs the same script. `make backfill` and `make backfill-all` take `WAREHOUSE=` and record a
+  second warehouse's runs in `.dagster_homes/<name>`, not in `.dagster_home`. Before, the
+  documented command put 3.26 billion rows into `lakehouse`, and the only way to make a second
+  warehouse was a test helper.
 - **Task 13** (bb47d95, 62bc549): the full history went into a second warehouse,
   `lakehouse_full`, not the main one. dbt reads all of RAW, and STAGING and MARTS are promised for
   the default years only (criterion 8). No year broke the key or scope rules, so R13 (skip such

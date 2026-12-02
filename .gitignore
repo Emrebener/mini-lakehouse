@@ -13,6 +13,8 @@ __pycache__/
 .lakehouse.lock
 .dagster_home/*
 !.dagster_home/dagster.yaml
+# One Dagster instance per second warehouse (make backfill WAREHOUSE=...)
+.dagster_homes/
 dbt_project/target/
 dbt_project/logs/
 .dg/

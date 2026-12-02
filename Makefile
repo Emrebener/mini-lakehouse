@@ -1,4 +1,4 @@
-.PHONY: setup up down lint test test-integration dev load backfill full-refresh
+.PHONY: setup up down lint test test-integration dev load backfill full-refresh compact
 
 CURRENT_YEAR := $(shell date -u +%Y)
 
@@ -47,3 +47,7 @@ backfill:
 # Rebuild every dbt model from scratch, e.g. after a large backfill: merging is slow per row.
 full-refresh:
 	uv run python -m mini_lakehouse.dbt_runtime build --full-refresh
+
+# Compact the tables that have too many small or delete files; ARGS=--all compacts every table.
+compact:
+	uv run python -m mini_lakehouse.maintenance $(ARGS)

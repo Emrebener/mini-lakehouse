@@ -149,3 +149,11 @@ def test_instance_allows_one_run_at_a_time(tmp_path, monkeypatch):
     monkeypatch.setenv("DAGSTER_HOME", str(tmp_path))
     with dg.DagsterInstance.get() as instance:
         assert instance.get_concurrency_config().run_queue_config.max_concurrent_runs == 1
+
+
+def test_weekly_compaction_runs_the_compaction_job_on_sundays_at_3_utc():
+    defs = load_definitions()
+    assert defs.resolve_job_def("compaction_job")
+    schedule = defs.resolve_schedule_def("weekly_compaction")
+    assert schedule.job_name == "compaction_job"
+    assert (schedule.cron_schedule, schedule.execution_timezone) == ("0 3 * * 0", "UTC")

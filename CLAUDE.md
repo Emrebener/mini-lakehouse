@@ -54,8 +54,9 @@ uv run python -m mini_lakehouse.dbt_runtime build --select stg_ghcn__stations   
 `make load`, `make backfill`, `make backfill-all` and `make dev` set `DAGSTER_HOME` to
 `.dagster_home`; run history lives there (git-ignored, except `dagster.yaml`). For a warehouse
 other than `lakehouse`, the backfill targets use `.dagster_homes/<warehouse>` instead, with a copy
-of the same `dagster.yaml`, so the main instance's partitions keep matching the main warehouse. Warnings from inside
-`dagster`, `dagster_dbt` and `sqlglot` during the integration tests are expected.
+of the same `dagster.yaml`, so the main instance's partitions keep matching the main warehouse.
+Warnings from inside `dagster`, `dagster_dbt` and `sqlglot` during the integration tests are
+expected.
 
 ## Architecture: the parts that span several files
 
@@ -142,8 +143,8 @@ breaks lineage and `tests/unit/test_definitions.py`.
 
 - `definitions.py` loads everything under `defs/`: `ingestion.py` (RAW assets and their two
   blocking checks: a failure fails the run after the sync commits, and `DBT_AFTER_UPSTREAM` holds
-  back the dbt models whose RAW parent failed),
-  `dbt.py`, `automation.py`, `maintenance.py`, `resources.py`.
+  back the dbt models whose RAW parent failed), `dbt.py`, `automation.py`, `maintenance.py`,
+  `resources.py`.
 - `raw/ghcn_daily` has one partition per year from 1750 (`YEARS`, fixed when the code loads) and
   `BackfillPolicy.single_run()`: a range is one run that syncs year by year, one commit each.
 - The current UTC year with no NOAA files yet is skipped; any other year without files fails with
@@ -171,8 +172,9 @@ the store; nothing frees them.
 **Settings** come from the environment (`settings.Settings.from_env`): `LAKEHOUSE_CATALOG_URI`,
 `LAKEHOUSE_WAREHOUSE` (default `lakehouse`), `GHCN_SOURCE_ROOT` (default `s3://noaa-ghcn-pds`),
 `LAKEHOUSE_MEMORY_LIMIT` (3GB), `LAKEHOUSE_THREADS` (4), `LAKEHOUSE_LOCK_PATH`,
-`LAKEHOUSE_MAX_DELETE_SHARE` (0.05), and the three compaction thresholds above. Threads matter: at 3GB, 6 threads ran dbt's `unique` test on
-`fct_daily_weather` out of memory in 3 of 4 runs (`docs/measurements.md`).
+`LAKEHOUSE_MAX_DELETE_SHARE` (0.05), and the three compaction thresholds above. Threads matter:
+at 3GB, 6 threads ran dbt's `unique` test on `fct_daily_weather` out of memory in 3 of 4 runs
+(`docs/measurements.md`).
 
 **No storage keys in clients.** Only Lakekeeper's warehouse credential holds one. DuckDB attaches
 with `AUTHORIZATION_TYPE 'none'` and gets per-table credentials from the catalog. The SeaweedFS IAM

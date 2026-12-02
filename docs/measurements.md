@@ -4,8 +4,9 @@ Numbers from real runs against NOAA's public bucket, taken on 2026-12-02 between
 07:08 UTC, and from checks made on the stack until 07:49 UTC (the section "Checks made while
 writing the docs"). Every number below comes from a command that was run; anything not measured
 says so.
-NOAA republishes its yearly files daily at about 09:00 to 10:00 UTC; every run here finished
-before that.
+NOAA republishes its yearly files daily, at about 09:00 to 10:00 UTC on the days seen before;
+every run here finished before 09:00. On 2026-12-02 it had not republished by 11:30 UTC (see
+[A real increment](#a-real-increment-not-measured-on-2026-12-02)).
 
 ## The machine and the settings
 
@@ -538,10 +539,26 @@ its one data file was in partition spec 0. Not run on the default years.
 - unit: 56 passed in 5.11 s;
 - integration: 51 passed in 87.33 s, against the running services.
 
+## A real increment: not measured on 2026-12-02
+
+The plan was one `make load` on the main warehouse right after NOAA's daily republish, to apply a
+real day of changes as an increment, then one `make compact`. It did not happen: NOAA did not
+republish in time.
+
+- NOAA's 2026 files were listed every 10 minutes from 08:13 to 11:23 UTC (`aws s3api
+  list-objects-v2 --no-sign-request --bucket noaa-ghcn-pds --prefix parquet/by_year/YEAR=2026/`),
+  and once more at 11:30:13. The newest `LastModified` of a 2026 file stayed
+  2026-12-01T09:15:12Z, and of a 2025 file 2026-12-01T09:16:15Z: the files the main warehouse was
+  loaded from at 05:12.
+- So `make load` and `make compact` were not run, and the main warehouse is unchanged since the
+  runs above. How long a real increment takes, what it writes per table, and what compaction then
+  does remain unmeasured.
+
 ## Not measured
 
 - A daily refresh that applies a real change: how long it takes and how many bytes it adds. The
-  one real day above was computed, not applied.
+  one real day above was computed, not applied, and NOAA had not republished by 11:30 UTC on
+  2026-12-02, when it was to be run.
 - A dbt build over the full history.
 - A run that outlasts the one-hour storage credentials.
 - Memory between samples, which were 10 to 13 seconds apart.

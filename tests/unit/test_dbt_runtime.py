@@ -49,6 +49,13 @@ def test_dbt_env(tmp_path):
     assert env["LAKEHOUSE_WAREHOUSE"] == "test_x"
 
 
+def test_dbt_env_passes_the_memory_limit_and_threads():
+    settings = dataclasses.replace(Settings.from_env(), memory_limit="1GB", threads=3)
+    env = dbt_env(settings)
+    assert env["LAKEHOUSE_MEMORY_LIMIT"] == "1GB"
+    assert env["LAKEHOUSE_THREADS"] == "3"
+
+
 def test_dbt_env_runs_dbt_in_utc_whatever_the_callers_zone(monkeypatch):
     monkeypatch.setenv("TZ", "America/New_York")
     assert dbt_env(Settings.from_env())["TZ"] == "UTC"

@@ -79,6 +79,8 @@ def dbt_env(settings: Settings) -> dict[str, str]:
         "LAKEHOUSE_CATALOG_URI": settings.catalog_uri,
         "LAKEHOUSE_WAREHOUSE": settings.warehouse,
         "LAKEHOUSE_MEMORY_LIMIT": settings.memory_limit,
+        # Without it DuckDB in dbt takes one thread per core, and more threads need more memory.
+        "LAKEHOUSE_THREADS": str(settings.threads),
     }
 
 

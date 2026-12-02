@@ -11,3 +11,7 @@ mini_lakehouse:
         - iceberg
       settings:
         memory_limit: "{{ env_var('LAKEHOUSE_MEMORY_LIMIT', '3GB') }}"
+        # DuckDB's own threads, not dbt's `threads` above (models run at once). Left unset, DuckDB
+        # takes one per core, and on 16 cores the unique test on fct_daily_weather (35M rows) ran
+        # out of memory at 3GB. The default matches Settings (docs/measurements.md).
+        threads: "{{ env_var('LAKEHOUSE_THREADS', '4') }}"

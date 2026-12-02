@@ -18,7 +18,7 @@ def test_defaults(monkeypatch):
     assert s.catalog_uri == "http://localhost:8181/catalog"
     assert s.warehouse == "lakehouse"
     assert s.source_root == "s3://noaa-ghcn-pds"
-    assert (s.memory_limit, s.threads, s.max_delete_share) == ("3GB", 6, 0.05)
+    assert (s.memory_limit, s.threads, s.max_delete_share) == ("3GB", 4, 0.05)
     assert s.lock_path == REPO_ROOT / ".lakehouse.lock"
 
 

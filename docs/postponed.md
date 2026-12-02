@@ -4,8 +4,9 @@ Things deliberately left out of the first version, kept here for future consider
 says why it waits and what is already known. Nothing here is committed to, and the order is not a
 priority order except for the first entry.
 
-Facts marked "run" were tested in the throwaway spike on 2026-11-30. Facts marked "read" come
-from documentation and were not tested.
+Facts marked "run" were tested: in the throwaway spike on 2026-11-30, or during the build where a
+later date says so. Facts marked "read" come from documentation or source code and were not
+tested.
 
 ## Dashboard
 
@@ -26,20 +27,77 @@ builds and measures the dbt models for 2024 to 2026 only.
 - **Known:** it needs fact tables partitioned by year, rebuilds that work year by year (a single
   statement may outlast the one-hour credentials), and roughly 35 to 40 GB of disk, estimated
   from the 2025 numbers.
+- **Known (run, 2026-12-02):** RAW holds the full history in a second warehouse,
+  `lakehouse_full`: 3,260,473,317 rows, 10.0 GB, loaded in 48 minutes (`docs/measurements.md`).
+  On the default years, STAGING took about the same space as RAW and MARTS 1.5 times as much.
+  The default build already needs about 3 GiB for DuckDB; the test that set that floor groups
+  every key of `fct_daily_weather`, so it should need more with more rows (reasoning, not
+  measured).
 
 ## Snapshot expiry and orphan-file cleanup
 
 Removing old table versions and the files only they point to.
 
-- **Why it waits:** no tool in this stack frees the space.
+- **Why it waits:** a non-goal of the first version (design spec, section 2), and no tool in this
+  stack deletes the files. Expiring snapshots alone frees no space and gives up time travel.
 - **Known (run):** PyIceberg 0.12.0 expired snapshots through Lakekeeper (5 down to 1) and the
   table stayed readable, but the files stayed in the store: 9 files and 516 MB were still there
   20 minutes later, of which the table referenced 1 file and 126 MB.
-- **Known (read):** DuckDB 2.0.1 has no expiry function. Lakekeeper's snapshot expiry and
-  orphan-file removal are part of its paid edition.
-- **Known (run):** a table's vended credentials can list and read the table's own folder, so a
-  custom cleanup is possible.
+- **Known (run, 2026-12-02): DuckDB 2.0.1 can expire snapshots, and that frees nothing either.**
+  This entry used to say "DuckDB 2.0.1 has no expiry function" (read in the docs). The iceberg
+  extension that DuckDB 2.0.1 installs (build `f979b5b28a`, 2026-11-18) has
+  `iceberg_expire_snapshots('catalog.schema.table', older_than => <timestamp>, retain_last => <n>,
+  snapshot_ids => [<id>, ...])`, which returns `deleted_snapshots` and `retained_snapshots`. In a
+  throwaway warehouse, on a table with five snapshots (two inserts, an update, a delete, then a
+  rewrite of every file):
+  - `retain_last => 1` alone removed nothing: `(0, 5)`. Without `older_than`, the cutoff is now
+    minus the table property `history.expire.max-snapshot-age-ms`, 5 days by default (read in the
+    extension's `expire_snapshots_planner.cpp`), and these snapshots were seconds old.
+  - `older_than => <now>, retain_last => 1` removed 4 of the 5: `(4, 1)`. Reading a removed
+    snapshot with `AT (VERSION => ...)` then failed with "Could not find snapshot with id". The
+    table's current rows were unchanged.
+  - All six Parquet files stayed in the store, five of them referenced only by the removed
+    snapshots (three data files, two delete files), and were still there five minutes later. The
+    call added one metadata file. The extension only commits a `remove-snapshots` update to the
+    catalog (read in `expire_snapshots_operator.cpp`), and Lakekeeper 0.15.1 deleted nothing.
+- **Known (read):** Lakekeeper's snapshot expiry and orphan-file removal are part of its paid
+  edition.
+- **Known (run):** a table's vended credentials can list, read and write the table's own folder,
+  so a custom cleanup is possible.
+- **What a cleanup would do (reasoning, not tried):** list a table's folder, subtract every file
+  that a remaining snapshot or the current metadata still references, and delete the rest, after
+  a grace period so that a commit in flight keeps its new files. Expiring snapshots first makes
+  the difference larger. `EXERCISES.md` has this as its last exercise.
 - **Consequence until then:** storage only grows. Compaction leaves the files it replaces behind.
+  So do dropped tables and deleted warehouses (next entry).
+
+## Files of dropped tables and deleted warehouses
+
+- **Known (run, 2026-12-02):** `DROP TABLE` through DuckDB, on a warehouse with Lakekeeper's hard
+  delete profile, removes the table from the catalog and leaves every file. The first, failed
+  default load's tables were dropped, and their 1,165,213,657 bytes are still in the bucket
+  under `warehouse/` (`docs/measurements.md`). Deleting a warehouse leaves its folder too: the
+  integration tests' `test_<hex>/` folders held 33,658,876 bytes before the default load.
+- **Not investigated:** whether DuckDB asks the catalog to purge on drop, and whether Lakekeeper
+  0.15.1 would then delete the files.
+- **Until then:** remove such a folder by hand, as a separate visible step that names it, for
+  example `fs.rm -r /buckets/lakehouse/test_<hex>` in `docker compose exec seaweedfs weed shell`
+  (not run during the build).
+
+## Partitioning dbt tables from their first build
+
+- **Why it matters:** `stg_ghcn__observations` and `fct_daily_weather` are partitioned by a dbt
+  post-hook, which runs after the first build has written the whole table as one unpartitioned
+  file in partition spec 0. The rewrite in DuckDB 2.0.1 would never apply the merge deletes
+  against that file, so `make compact` rewrites such a table once, every file, into the default
+  spec. On the default years that copied both tables: the volume grew by 847,142,452 bytes, and
+  the old files stay (`docs/measurements.md`).
+- **Known (run, 2026-12-02, on the test fixture in a throwaway warehouse):** `--full-refresh`
+  inserts into a new `<model>__dbt_tmp` table, swaps it in by renaming, and drops the old table.
+  The rebuilt `fct_daily_weather` had one snapshot and its one data file in spec 0 again. So the
+  next `make compact` copies such a table again (reasoning from the rule above, not run).
+- **Not tried:** creating the table partitioned before dbt's first insert, for example in a
+  pre-hook, or a partitioning option in dbt-oss 2.0.11's DuckDB adapter.
 
 ## Authentication and authorization on the catalog
 
@@ -95,8 +153,35 @@ updates and deletes between two dates.
 - **Known:** running it in Compose would also make the store's endpoint name a non-issue, since
   every client would then be inside the Compose network.
 
+## Runs that outlast their storage credentials
+
+- **Why it waits:** no run of the first version has needed it. The full history loads year by
+  year, and its longest run took 48 minutes.
+- **Known (run, 2026-12-02):** a vended session token is valid for 3,600 seconds from when it is
+  issued (its `exp` minus `iat`; `tokenDuration` is `1h` in `compose.yaml`). The catalog reuses
+  tokens: two separate processes loading the same tables at 07:16 UTC both got the tokens issued
+  at 06:49:46 UTC, with 33.7 minutes left. So a run can start with much less than an hour.
+- **Not tested:** what DuckDB does when the token expires during a statement, and when the
+  catalog issues a new token instead of a cached one.
+
 ## Smaller items
 
+- **A `unique` test on `stg_ghcn__observations`' key.** It has `not_null` on its three key
+  columns and no `unique` test (the design spec, section 8.5, asks for one; the plan left it
+  out). Duplicate keys are stopped earlier: the sync rejects them in the source, and the RAW check
+  `no_duplicate_live_keys` runs after every sync. Such a test would group all 104 million keys;
+  the 35-million-key test on `fct_daily_weather` already set the memory floor (reasoning, not
+  measured).
+- **Per-year asset checks.** The two RAW checks run once per run and pass only if every year in
+  it passes, with per-year detail in their metadata. Partitioned asset checks are a preview
+  feature in Dagster 1.13.31.
+- **A range run that fails part-way.** Each year is its own commit, so the years before the
+  failure stay loaded, but Dagster records no materialization for them (seen on 2026-12-02 when
+  a backfill stopped at 1751). `make backfill-all` stops at the first range that fails.
+- **Retries for the dbt asset.** It has no retry policy, so a network error during `dbt build`
+  fails the run, and the run has to be started again. A retry would also repeat failing tests.
+- **`make load` while `make dev` is running.** The writer lock keeps them from writing to the
+  lakehouse at the same time, but both then use `.dagster_home`'s storage at once. Not tried.
 - **Schema migration runner.** The first version demonstrates schema evolution in a test and has
   no tool for applying schema changes to existing tables.
 - **More reference data.** `ghcnd-inventory.txt` (which station has which element, and for which

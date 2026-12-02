@@ -1,7 +1,7 @@
 # Measurements
 
 Numbers from real runs against NOAA's public bucket, taken on 2026-12-02 between 04:56 and
-06:16 UTC. Every number below comes from a command that was run; anything not measured says so.
+07:08 UTC. Every number below comes from a command that was run; anything not measured says so.
 NOAA republishes its yearly files daily at about 09:00 to 10:00 UTC; every run here finished
 before that.
 
@@ -81,6 +81,43 @@ Success criterion 3. Run right after, 05:16:31 to 05:20:08.
   (`iceberg_snapshots`): `raw.ghcn_daily` 3, every other table 1.
 - An unchanged year costs more than a new one: comparing a year with the table reads the source
   several times and joins it with the year's 30 to 38 million rows.
+
+## One real day of changes: 2025, as republished on 2026-12-01
+
+NOAA rewrites every yearly file every day, so the files do not say what changed. To see what one
+day changes in a past year, NOAA's 2025 files as of 2026-12-02 07:07 UTC were compared with the
+copy of 2025 that the spike made on 2026-11-30 at 16:50 UTC (`spike/data/ghcn_2025.parquet`,
+outside version control, written after that day's republish). The comparison used the sync's own
+code, `validate_source` and `compute_changes` from `changes.py`, in a local DuckDB file with a 2GB
+limit and 4 threads. The lakehouse was not involved. It took 37.5 s in all: 10.7 s to copy NOAA's
+127 files (117,198,901 bytes) and 18.7 s for the change set. Largest process 2.25 GiB.
+
+Of 36,355,786 rows, three differed:
+
+| Station | Day | Element | 2026-11-30 | 2026-12-02 |
+|---|---|---|---|---|
+| USR0000ABNT | 2025-12-19 | TMAX | -217 (-21.7 °C), no quality flag | -217, quality flag `S` ("failed spatial consistency check" in NOAA's readme) |
+| USW00023271 | 2025-06-01 | PRCP | 0 | gone |
+| USW00023271 | 2025-06-01 | SNOW | 0 | gone |
+
+So the sync's change set is 0 inserted, 1 updated and 2 deleted, and the year's live rows go from
+36,355,786 to 36,355,784, the count the default load found. The two withdrawn rows were the
+station's only observations in June 2025.
+
+The main warehouse was loaded on 2026-12-02 from the files as they are now, so it holds the
+"after" state; this change was never applied to it as an increment. Its rows for the two
+station-days, read with plain queries, next to the "before" values computed from the copy with
+the marts' own formulas:
+
+| | Before (from the copy) | After (in the main warehouse) |
+|---|---|---|
+| `fct_daily_weather` USR0000ABNT, 2025-12-19 | `tmax_c` -21.7, `tmin_c` -26.1 | `tmax_c` NULL, `tmin_c` -26.1 |
+| `fct_daily_weather` USW00023271, 2025-06-01 | `prcp_mm` 0.0, `snow_mm` 0 | no row |
+| `fct_station_month` USR0000ABNT, 2025-12 | `avg_tmax_c` -7.483 (rounded), `days_with_tmax` 29 | `avg_tmax_c` -6.975, `days_with_tmax` 28 |
+| `fct_station_month` USW00023271, 2025-06 | `total_prcp_mm` 0.0, `days_with_prcp` 1, `days_with_snow` 1 | no row |
+
+`stg_ghcn__observations` holds the TMAX row with `quality_flag` `S` and `passed_quality_check`
+false.
 
 ## The tables after the default load
 
@@ -415,6 +452,8 @@ lake.marts.fct_station_month: no compaction needed
 
 ## Not measured
 
+- A daily refresh that applies a real change: how long it takes and how many bytes it adds. The
+  one real day above was computed, not applied.
 - A dbt build over the full history.
 - A run that outlasts the one-hour storage credentials.
 - Memory between samples, which were 10 to 13 seconds apart.

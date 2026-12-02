@@ -66,7 +66,7 @@ def test_updated_at_is_utc_wall_time_whatever_the_dbt_process_zone(
     held the dbt process's local time, the watermark would shift whenever that zone changes (a
     different TZ, or the hour that repeats when DST ends), and rows could be skipped."""
     load_raw(lake, src)
-    monkeypatch.setenv("TZ", "America/New_York")  # inherited by the dbt subprocess
+    monkeypatch.setenv("TZ", "America/New_York")  # the caller's zone; dbt_env sets TZ=UTC
     build(test_settings, "staging")
     pairs = (
         connect(test_settings)

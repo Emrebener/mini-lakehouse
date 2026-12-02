@@ -80,6 +80,11 @@ with their units and scales.
 
 You need Linux on x86-64, Docker with Compose, [uv](https://docs.astral.sh/uv/), `openssl`, and
 network access to the image registries, GitHub, DuckDB's extension repository and NOAA's bucket.
+The name `seaweedfs.localhost` must resolve to loopback on the host: the catalog hands that
+endpoint to every client. systemd's resolver and `nss-myhostname` resolve any name ending in
+`.localhost` to loopback, and it resolved on the measured machine and on GitHub's runners with no
+hosts entry. Check with `getent hosts seaweedfs.localhost`; if it prints nothing, add
+`127.0.0.1 seaweedfs.localhost` to `/etc/hosts`.
 The measured runs used Docker 29.9.3 with Compose 5.7.0, and about 3 GiB of memory for DuckDB next
 to 2 GiB for SeaweedFS.
 
@@ -290,6 +295,10 @@ Other limitations:
 - **STAGING and MARTS are built and tested for 2024 to 2026 only.** The full history exists in RAW
   of the second warehouse, and no dbt build has run over it.
 - **One writer at a time.** A second writer waits for the lock and gives up after 10 minutes.
+- **The watermarks assume the host's clock never goes back.** The sync stamps `_updated_at` with
+  the host's time, and the watermark models read RAW rows stamped after their newest. Rows
+  stamped after the clock was set back would be skipped until a `make full-refresh`. Nothing
+  checks for it.
 - **Dagster runs on demand,** as `make dev`. The schedules fire only while it runs. A missed day
   needs no backfill, since each sync covers a whole year. Running `make load` while `make dev` is
   up has not been tried.
@@ -329,7 +338,9 @@ Other limitations:
 
 ## Tests and CI
 
-- **Unit tests** need no services and no network.
+- **Unit tests** need no services and no network, once DuckDB's `httpfs` extension is in its
+  extension cache: one test installs it, so a first run on a fresh machine downloads it (CI
+  installs it in a step before the tests).
 - **Integration tests** need the Compose services and nothing else. They run in a throwaway
   warehouse `test_<hex>` that the session creates and deletes, on a fixture in NOAA's layout: two
   stations with observations, two years, and trimmed real reference files. They never read NOAA.

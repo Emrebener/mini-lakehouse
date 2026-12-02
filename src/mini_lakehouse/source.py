@@ -14,8 +14,8 @@ STATES_FILE = "ghcnd-states.txt"
 def files_sql(pattern: str) -> str:
     """The number and total size in bytes of the files matching `pattern`; (0, 0) if none match.
 
-    Only `size` is selected, so DuckDB lists the files (and sends a HEAD over HTTP) but does not
-    read them.
+    Only `size` is selected, so no file is read. Over S3 a glob costs one listing request per
+    1,000 keys and no HEAD, and a single file one HEAD (seen in DuckDB's HTTP log, 2026-12-02).
     """
     return f"SELECT count(*) AS files, coalesce(sum(size), 0) AS bytes FROM read_blob('{pattern}')"
 

@@ -120,3 +120,34 @@ def test_compaction_reports_the_delete_files_left_after_the_rewrite(lake, monkey
     snapshot = latest_snapshot_id(con, table)
     assert run_job(con, monkeypatch, table) == [f"{table}: no compaction needed"]
     assert latest_snapshot_id(con, table) == snapshot
+
+
+def test_files_from_before_partitioning_are_rewritten_once_into_the_default_spec(lake, monkeypatch):
+    # A dbt first build writes one unpartitioned file, then its post-hook partitions the table.
+    # The rewrite only picks that file by size, so its merge deletes would stay for good.
+    con = lake
+    table = "lake.maint.repartitioned"
+    con.execute("CREATE SCHEMA lake.maint")
+    con.execute(f"CREATE TABLE {table} (d DATE, v INT)")
+    con.execute(
+        f"INSERT INTO {table} SELECT make_date(2000 + y::INT, 1, 1), i::INT "
+        "FROM range(3) a(y), range(10) b(i)"
+    )
+    con.execute(f"ALTER TABLE {table} SET PARTITIONED BY (year(d))")
+    con.execute(f"UPDATE {table} SET v = v + 100 WHERE v < 3")
+    rows = con.execute(f"SELECT * FROM {table} ORDER BY ALL").fetchall()
+    default_spec = con.execute(
+        f"SELECT DISTINCT spec_id FROM iceberg_partition_specs({table}) WHERE is_default"
+    ).fetchone()[0]
+
+    [line] = run_job(con, monkeypatch, table)
+    assert ", delete files 1 -> 0, " in line, line
+    files = con.execute(
+        f"SELECT content, spec_id, count(*) FROM iceberg_files({table}) GROUP BY ALL"
+    ).fetchall()
+    assert files == [(0, default_spec, 3)]  # one file per year, all in the default spec
+    assert con.execute(f"SELECT * FROM {table} ORDER BY ALL").fetchall() == rows
+
+    snapshot = latest_snapshot_id(con, table)
+    assert run_job(con, monkeypatch, table) == [f"{table}: no compaction needed"]
+    assert latest_snapshot_id(con, table) == snapshot

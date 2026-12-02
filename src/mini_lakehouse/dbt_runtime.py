@@ -62,8 +62,17 @@ def check_driver(manifest_dir: Path = MANIFEST_DIR) -> None:
 
 
 def dbt_env(settings: Settings) -> dict[str, str]:
+    """The environment for every dbt invocation.
+
+    TZ is UTC because dbt creates TIMESTAMPTZ columns as TIMESTAMP without zone, converting in
+    DuckDB's session zone, which is the process's zone. In UTC the stored wall time, and so every
+    watermark, does not depend on the host's zone or its DST changes. DuckDB's `TimeZone` setting
+    in profiles.yml is not enough: dbt-oss 2.0.11 applies other settings from there but the
+    session still runs in the process's zone.
+    """
     return {
         **os.environ,
+        "TZ": "UTC",
         "ADBC_DRIVER_PATH": str(MANIFEST_DIR),
         "DBT_SEND_ANONYMOUS_USAGE_STATS": "false",
         "DBT_DISABLE_VERSION_CHECK": "true",

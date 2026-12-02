@@ -59,6 +59,27 @@ def test_changes_and_deletions_arrive(lake, src, test_settings, tmp_path):
     ]
 
 
+def test_updated_at_is_utc_wall_time_whatever_the_dbt_process_zone(
+    lake, src, test_settings, monkeypatch
+):
+    """dbt stores RAW's TIMESTAMPTZ as a TIMESTAMP without zone. It must hold UTC wall time: if it
+    held the dbt process's local time, the watermark would shift whenever that zone changes (a
+    different TZ, or the hour that repeats when DST ends), and rows could be skipped."""
+    load_raw(lake, src)
+    monkeypatch.setenv("TZ", "America/New_York")  # inherited by the dbt subprocess
+    build(test_settings, "staging")
+    pairs = (
+        connect(test_settings)
+        .execute(
+            f"SELECT s._updated_at, timezone('UTC', r._updated_at) FROM {OBS} AS s "
+            "JOIN lake.raw.ghcn_daily AS r USING (station_id, obs_date, element)"
+        )
+        .fetchall()
+    )
+    assert len(pairs) == 10
+    assert pairs == [(utc, utc) for _, utc in pairs]
+
+
 def test_changed_station_name_writes_one_row(lake, src, test_settings, tmp_path):
     load_raw(lake, src)
     build(test_settings, "staging")

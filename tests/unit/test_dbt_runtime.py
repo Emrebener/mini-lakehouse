@@ -49,6 +49,11 @@ def test_dbt_env(tmp_path):
     assert env["LAKEHOUSE_WAREHOUSE"] == "test_x"
 
 
+def test_dbt_env_runs_dbt_in_utc_whatever_the_callers_zone(monkeypatch):
+    monkeypatch.setenv("TZ", "America/New_York")
+    assert dbt_env(Settings.from_env())["TZ"] == "UTC"
+
+
 def test_check_driver_rejects_a_manifest_without_the_library_path(tmp_path):
     (tmp_path / "duckdb.toml").write_text("[Driver]\nentrypoint = 'duckdb_adbc_init'\n")
     with pytest.raises(DriverMismatch, match="make setup"):

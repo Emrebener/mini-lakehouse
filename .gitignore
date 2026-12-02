@@ -20,3 +20,6 @@ dbt_project/logs/
 # Tool caches
 .ruff_cache/
 .pytest_cache/
+
+# DuckDB spill files
+.tmp/

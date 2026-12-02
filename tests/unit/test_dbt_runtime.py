@@ -47,3 +47,23 @@ def test_dbt_env(tmp_path):
     assert env["DBT_SEND_ANONYMOUS_USAGE_STATS"] == "false"
     assert env["DBT_DISABLE_VERSION_CHECK"] == "true"
     assert env["LAKEHOUSE_WAREHOUSE"] == "test_x"
+
+
+def test_check_driver_rejects_a_manifest_without_the_library_path(tmp_path):
+    (tmp_path / "duckdb.toml").write_text("[Driver]\nentrypoint = 'duckdb_adbc_init'\n")
+    with pytest.raises(DriverMismatch, match="make setup"):
+        check_driver(tmp_path)
+
+
+def test_check_driver_rejects_an_unparseable_manifest(tmp_path):
+    (tmp_path / "duckdb.toml").write_text("[Driver\nthis is not toml")
+    with pytest.raises(DriverMismatch, match="make setup"):
+        check_driver(tmp_path)
+
+
+def test_check_driver_rejects_a_library_that_is_not_a_shared_object(tmp_path):
+    lib = tmp_path / "libduckdb.so"
+    lib.write_text("not a shared object")
+    write_manifest(tmp_path, lib)
+    with pytest.raises(DriverMismatch, match="make setup"):
+        check_driver(tmp_path)

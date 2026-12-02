@@ -40,10 +40,20 @@ def check_driver(manifest_dir: Path = MANIFEST_DIR) -> None:
     manifest = manifest_dir / "duckdb.toml"
     if not manifest.is_file():
         raise DriverMismatch(f"No DuckDB driver manifest at {manifest}. Run `make setup`.")
-    library = Path(tomllib.loads(manifest.read_text())["Driver"]["shared"]["linux_amd64"])
+    try:
+        library = Path(tomllib.loads(manifest.read_text())["Driver"]["shared"]["linux_amd64"])
+    except (tomllib.TOMLDecodeError, KeyError, TypeError) as err:
+        raise DriverMismatch(
+            f"{manifest} is not a usable driver manifest. Run `make setup`."
+        ) from err
     if not library.is_file():
         raise DriverMismatch(f"{manifest} names {library}, which is missing. Run `make setup`.")
-    found = library_version(library)
+    try:
+        found = library_version(library)
+    except (OSError, AttributeError) as err:
+        raise DriverMismatch(
+            f"{library} cannot be loaded as DuckDB ({err}). Run `make setup`."
+        ) from err
     if found != duckdb.__version__:
         raise DriverMismatch(
             f"dbt would use DuckDB {found} ({library}) but Python uses DuckDB "

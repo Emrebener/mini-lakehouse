@@ -50,7 +50,11 @@ def test_credentials_are_scoped_to_one_table(con):
     assert probe.execute(f"SELECT count(*) FROM read_parquet('{file_a}')").fetchone() == (1,)
     with pytest.raises(duckdb.Error, match="403|AccessDenied|Forbidden"):
         probe.execute(f"SELECT count(*) FROM read_parquet('{file_b}')").fetchone()
-    with pytest.raises(duckdb.Error):
+    # Positive control: the same credentials can write into table A's folder, so the
+    # denial below is about scope, not about read-only credentials.
+    dir_a = file_a.rsplit("/", 1)[0]
+    probe.execute(f"COPY (SELECT 1) TO '{dir_a}/probe_control.parquet' (FORMAT parquet)")
+    with pytest.raises(duckdb.Error, match="403|AccessDenied|Forbidden"):
         probe.execute(f"COPY (SELECT 1) TO '{file_b.rsplit('/', 1)[0]}/x.parquet' (FORMAT parquet)")
 
 

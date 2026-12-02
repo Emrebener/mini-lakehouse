@@ -1,0 +1,11 @@
+element,description,unit,scale
+TMAX,Maximum temperature,degC,0.1
+TMIN,Minimum temperature,degC,0.1
+PRCP,Precipitation,mm,0.1
+SNOW,Snowfall,mm,1
+SNWD,Snow depth,mm,1
+TAVG,Average temperature,degC,0.1
+TOBS,Temperature at the time of observation,degC,0.1
+AWND,Average daily wind speed,m/s,0.1
+WESD,Water equivalent of snow on the ground,mm,0.1
+EVAP,Evaporation of water from evaporation pan,mm,0.1

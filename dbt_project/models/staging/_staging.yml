@@ -1,0 +1,32 @@
+models:
+  - name: stg_ghcn__observations
+    description: "One row per station, day and element, in NOAA's units. Deleted rows stay, flagged."
+    columns:
+      - name: station_id
+        data_tests: [not_null]
+      - name: obs_date
+        data_tests: [not_null]
+      - name: element
+        data_tests: [not_null]
+  - name: stg_ghcn__stations
+    description: "One row per station, with country and state names. Deleted rows stay, flagged."
+    columns:
+      - name: station_id
+        data_tests: [not_null, unique]
+      - name: climate_network
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [HCN, CRN]
+      - name: latitude
+        data_tests:
+          - is_between:
+              arguments:
+                min_value: -90
+                max_value: 90
+      - name: longitude
+        data_tests:
+          - is_between:
+              arguments:
+                min_value: -180
+                max_value: 180

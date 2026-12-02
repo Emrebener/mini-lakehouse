@@ -6,10 +6,11 @@ import uuid
 import duckdb
 import pytest
 
+from mini_lakehouse.dbt_runtime import run_dbt
 from mini_lakehouse.lakehouse import CATALOG, connect
 from mini_lakehouse.settings import REPO_ROOT, Settings
 from mini_lakehouse.sync import sync_table
-from mini_lakehouse.tables import GHCN_DAILY
+from mini_lakehouse.tables import GHCN_COUNTRIES, GHCN_DAILY, GHCN_STATES, GHCN_STATIONS
 from tests.support.ghcn_fixture import make_source
 
 MANAGEMENT_URL = "http://127.0.0.1:8181"
@@ -157,3 +158,21 @@ def sync_year(con, src, year, **kw):
         max_delete_share=kw.pop("max_delete_share", 1.0),
         **kw,
     )
+
+
+def load_raw(con, src) -> None:
+    """Sync 2024, 2025 and the three reference tables into RAW."""
+    for year in (2024, 2025):
+        sync_year(con, src, year)
+    for spec, sql in (
+        (GHCN_STATIONS, src.stations_sql()),
+        (GHCN_COUNTRIES, src.countries_sql()),
+        (GHCN_STATES, src.states_sql()),
+    ):
+        sync_table(con, spec, source_sql=sql, scope=None, label=spec.name, max_delete_share=1.0)
+
+
+def build(test_settings, *select: str) -> None:
+    """Run `dbt build --select <select>` and assert it succeeded; the output shows on failure."""
+    result = run_dbt(["build", "--select", *select], test_settings)
+    assert result.returncode == 0, result.stdout + result.stderr

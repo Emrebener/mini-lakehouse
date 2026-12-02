@@ -1,0 +1,9 @@
+sources:
+  - name: raw
+    database: lake
+    schema: raw
+    tables:
+      - name: ghcn_daily
+      - name: ghcn_stations
+      - name: ghcn_countries
+      - name: ghcn_states

@@ -7,3 +7,16 @@ spike/
 # Python
 __pycache__/
 .venv/
+
+# Local runtime state
+.drivers/
+.lakehouse.lock
+.dagster_home/*
+!.dagster_home/dagster.yaml
+dbt_project/target/
+dbt_project/logs/
+.dg/
+
+# Tool caches
+.ruff_cache/
+.pytest_cache/

@@ -1,0 +1,309 @@
+# Development
+
+Working on the code: the environment, the test suites, CI, and step-by-step recipes for the
+changes this project is likely to need. Read [architecture.md](architecture.md) first; the rules
+for dbt models are in [dbt.md](dbt.md#writing-or-changing-a-model).
+
+## Environment
+
+```bash
+make setup            # .env, uv sync, the DuckDB library for dbt
+make up               # the services, for the integration tests
+uv run dg check defs  # the code location loads
+```
+
+- **Python 3.13** (`.python-version`; `requires-python = ">=3.13,<3.14"` because dagster-dbt
+  0.29.31 requires Python below 3.14).
+- **`uv sync`** installs the pinned dependencies and the `dev` group: `dagster-dg-cli`,
+  `dagster-webserver`, `pytest` and `ruff`. Their versions are fixed in `uv.lock`.
+- **The DuckDB library for dbt** (`.drivers/`) is needed even for the unit tests: they parse the
+  dbt project, and dbt always runs with the project's driver manifest.
+- **DuckDB's `httpfs` extension** must be in DuckDB's extension cache for the unit tests to stay
+  offline. `tests/unit/test_changes.py` installs it, so the first run on a fresh machine downloads
+  it; CI installs it in a step of its own.
+
+## Code layout
+
+| Module (`src/mini_lakehouse/`) | What it holds |
+|---|---|
+| `settings.py` | `Settings.from_env()` and every environment variable's default; `REPO_ROOT`, `MAIN_WAREHOUSE` |
+| `lakehouse.py` | `connect` (DuckDB with the catalog attached as `lake`), `writer_lock`, `latest_snapshot_id`, `LakehouseUnavailable` |
+| `tables.py` | `TableSpec`, the five RAW tables, `ensure_table` |
+| `source.py` | `GhcnSource`: the SQL that reads NOAA's files; `elements_sql` for the committed CSV |
+| `changes.py` | `validate_source`, `compute_changes`, `SourceError` |
+| `sync.py` | `sync_table`, `SyncResult`, `DeleteGuardError` |
+| `maintenance.py` | Compaction; `python -m mini_lakehouse.maintenance` (`make compact`) |
+| `backfill.py` | `python -m mini_lakehouse.backfill` (`make backfill-all`) |
+| `dbt_runtime.py` | `check_driver`, `dbt_env`, `run_dbt`; `python -m mini_lakehouse.dbt_runtime` |
+| `dbt_project.py` | `DBT_PROJECT`, `dbt_resource`, `dbt_environment`, `prepare` |
+| `definitions.py` | The Dagster code location: loads `defs/` |
+| `defs/` | `ingestion.py`, `dbt.py`, `automation.py`, `maintenance.py`, `resources.py` ([architecture.md](architecture.md#dagster)) |
+
+## Tests
+
+| Suite | Command | Needs | Marker |
+|---|---|---|---|
+| Unit (`tests/unit/`) | `make test` (`uv run pytest`) | No services, no network | none; `addopts = "-m 'not integration'"` in `pyproject.toml` deselects the others |
+| Integration (`tests/integration/`) | `make test-integration` (`uv run pytest -m integration`) | `make up` | `pytestmark = pytest.mark.integration` in every module |
+
+One test, or one module:
+
+```bash
+uv run pytest tests/unit/test_changes.py
+uv run pytest tests/integration/test_sync.py::test_unchanged_source_writes_nothing -m integration
+```
+
+The current counts and times are in [measurements](measurements.md#the-test-suites).
+
+- `tests/conftest.py` parses the dbt project (`prepare`) when the session starts, so no test runs
+  against a stale `manifest.json`.
+- No test reads NOAA. CI sets `GHCN_SOURCE_ROOT=/nonexistent`, so a test that used the default
+  source would fail.
+- No test writes to the main warehouse. `test_services.py` reads its storage profile and runs
+  `make up`, which finds it already there.
+- Warnings from inside `dagster`, `dagster_dbt` and `sqlglot` are expected.
+- **Test first.** Write the test, watch it fail, then write the code.
+
+### The fixture
+
+`tests/support/ghcn_fixture.py` writes a source in NOAA's layout into `tmp_path`:
+`parquet/by_year/YEAR=<y>/ELEMENT=<e>/part_0.snappy.parquet` with NOAA's seven in-file columns
+(`ID`, `DATE`, `DATA_VALUE`, `M_FLAG`, `Q_FLAG`, `S_FLAG`, `OBS_TIME`; `ELEMENT` and `YEAR` exist only
+in the path), and copies the trimmed real reference files from `tests/fixtures/ghcn/`: 5 stations,
+3 countries, 3 states. The element list is the committed `reference/ghcn_elements.csv`.
+
+`BASE` and `CHANGED_2025` define every expected count. Station A is `ACW00011604`, B is
+`AE000041196`:
+
+| Data | Rows |
+|---|---|
+| `BASE[2024]` | 6: A's TMAX, TMIN and PRCP on 2024-01-01 and TMAX on 2024-01-02; B's TMAX and TMIN on 2024-01-01, the TMIN with quality flag `G` |
+| `BASE[2025]` | 4: A's TMAX on 2025-01-01; B's PRCP and SNOW on 2025-01-01; B's TAVG on 2025-01-02 |
+| `CHANGED_2025` | 2025 republished: A's TMAX corrected (300 to 305), B's PRCP and SNOW withdrawn, A's TMIN on 2025-01-03 added. A sync writes 1 insert, 1 update and 2 deletions; 3 rows stay live. |
+| `GAP_YEAR_ROWS` | 2020, 2 rows: with `make_source_with_gap`, the published years are 2020, 2024 and 2025 |
+
+What the tests expect after loading `BASE` and building: 10 rows in `raw.ghcn_daily` and in
+`stg_ghcn__observations` (9 pass the quality check), 5 in `fct_daily_weather` (B's 2025-01-02 has
+only TAVG, so no row), 4 in `fct_station_month` and 5 in `dim_station`.
+
+### The test warehouse
+
+- The session fixture `test_settings` creates a warehouse `test_<8 hex>` with `create_warehouse`,
+  which runs `scripts/lakekeeper_setup.sh <name>` on the host against `http://127.0.0.1:8181`, with
+  the key pair read from `.env`. Its settings use that warehouse, `max_delete_share=1.0` and a lock
+  file of their own in a temporary folder. At the end of the session it drops every table and
+  namespace and deletes the warehouse. The warehouse's files stay in the bucket.
+- The `lake` fixture drops every table first, so each test that uses it starts empty. `con` is a
+  connection, `src` a fixture source under `tmp_path`, `connect_fresh` opens new connections.
+- Helpers in `tests/integration/conftest.py`: `sync_year(con, src, year, **kw)`,
+  `load_raw(con, src)` (2024, 2025 and the four reference tables), `build(test_settings, *select)`
+  (runs `dbt build --select ...` through `run_dbt` and asserts it succeeded), `management(path,
+  method, body)` for Lakekeeper's management API, `warehouse_id(name)` and `reset_lake(con)`.
+
+### How the tests assert "writes nothing"
+
+- **No snapshot.** The latest snapshot ID (`latest_snapshot_id`) or the snapshot count
+  (`iceberg_snapshots`) is the same before and after: the sync tests, and the second-build tests
+  of every dbt model.
+- **Only these rows.** `rows_written_since` in `test_dbt_marts.py` sums `record_count` of the data
+  files added to each mart after a snapshot sequence number (`iceberg_metadata`, status `ADDED`,
+  content `DATA`). A tombstone counts, since the merge writes it before the post-hook deletes it.
+- **Only these rows in RAW.** The sync tests pass a fixed `now=` and look for rows with that
+  `_updated_at`.
+- No mart row is left with `_is_deleted` true (`assert_no_tombstones`).
+
+The same checks by hand: [dbt.md](dbt.md#checking-that-a-build-writes-nothing).
+
+### Dagster in tests
+
+- **End to end** (`test_end_to_end.py`): `dg.materialize` with the three resources pointed at the
+  test warehouse and the fixture (`lakehouse_resources`). A range backfill is simulated with the
+  run tags `dagster/asset_partition_range_start` and `dagster/asset_partition_range_end`.
+- **Definitions** (`tests/unit/test_definitions.py`): asset keys and lineage, checks, partitions,
+  resources, the instance's run queue (with a copy of `.dagster_home/dagster.yaml`).
+- **Schedules:** `dg.build_schedule_context(scheduled_execution_time=...)` and
+  `schedule.evaluate_tick(context)`.
+- **Automation:** `dg.evaluate_automation_conditions` on an ephemeral instance, with
+  materializations and check results reported by `instance.report_runless_asset_event`.
+
+## CI
+
+`.github/workflows/ci.yml` runs on every push, in two jobs:
+
+- **`unit`:** `uv sync`, `make lint`, `uv run python scripts/setup_driver.py`, install `httpfs`,
+  `make test`.
+- **`integration`:** a 20-minute timeout and `GHCN_SOURCE_ROOT=/nonexistent`; `make setup`,
+  `make up`, `make test-integration`; `docker compose logs --tail 200` on failure; `make down`
+  always.
+
+`seaweedfs.localhost` resolves on GitHub's runners with no hosts entry (spec section 17).
+
+## Lint and format
+
+```bash
+make lint                 # ruff check . and ruff format --check .
+uv run ruff format .      # format
+uv run ruff check --fix . # fix what ruff can
+```
+
+Line length is 100. `docs/` is excluded (`extend-exclude` in `pyproject.toml`).
+
+## Recipes
+
+Every recipe ends the same way: `make lint`, `make test`, `make test-integration`, and the docs
+that describe what changed ([CLAUDE.md](../CLAUDE.md), "Keeping the docs true").
+
+While developing, remember that every command defaults to the main warehouse. Build and sync in
+the integration tests' warehouse, or in a practice warehouse as in
+[EXERCISES.md](../EXERCISES.md) exercise 0.
+
+### Add a RAW table or reference source
+
+1. **`tables.py`:** a `TableSpec` with `name="lake.raw.<table>"`, the columns and their DuckDB
+   types, the key, and `partitioned_by` if any. The sync adds the three stamp columns.
+2. **`source.py`:** SQL that reads the source and returns exactly those columns, and SQL for its
+   file count and size (`files_sql`). A NOAA fixed-width file is cut with `_fixed(...)`, using the
+   positions from NOAA's readme; add its file name as a constant.
+3. **`defs/ingestion.py`:** for an unpartitioned table synced whole,
+   `raw_<table> = _reference_asset(SPEC, source_sql, files_sql, description)`. It gets the retry
+   policy and both blocking checks. A partitioned table needs an asset of its own, like
+   `raw_ghcn_daily`.
+4. **Schedule it:** add the asset to `raw_reference_job` in `defs/automation.py`, and to the
+   second `dg launch` of the `load` target in the `Makefile`.
+5. **dbt:** add the table under the `raw` source in `dbt_project/models/staging/_ghcn__sources.yml`,
+   so the dbt models that read it connect to the Python asset `raw/<table>`. Then a staging model
+   ([Add or change a dbt model](#add-or-change-a-dbt-model)).
+6. **Tests:** a trimmed real file in `tests/fixtures/ghcn/` and in `REFERENCE_FILES`
+   (`tests/support/ghcn_fixture.py`); a unit test of the SQL in `tests/unit/test_source.py`; the
+   new key in `REFERENCE` in `tests/unit/test_definitions.py` (and the check count in
+   `test_every_raw_check_is_blocking`, now 10); `load_raw` in `tests/integration/conftest.py`; a
+   sync test for a first load and an unchanged reload.
+7. **Docs:** the RAW table in [architecture.md](architecture.md#raw) and the layer table in the
+   README.
+
+### Add a column to a RAW table
+
+1. Add it to the `TableSpec` and to the source SQL.
+2. **Existing tables do not change by themselves.** `ensure_table` only creates a missing table.
+   Add the column to each warehouse that has the table, under the writer lock:
+   `alter table lake.raw.<table> add column <name> <type>` (as in
+   [EXERCISES.md](../EXERCISES.md) exercise 4). There is no migration tool
+   ([postponed](postponed.md#smaller-items)).
+3. **The next sync rewrites rows.** Every non-key column is compared, so in each scope synced
+   afterwards, every row whose source value is not NULL differs from the table's NULL and is
+   updated (reasoning from `changes.py`; not run). Years that are not synced again keep NULL.
+4. The sync's `MERGE` names its insert columns, so it keeps working while the table has a column
+   the spec does not know (`test_sync.py::test_sync_still_works_after_a_column_is_added`, R16).
+5. To carry the column into STAGING, add it to the model and rebuild with a full refresh
+   ([dbt.md](dbt.md#adding-a-column-to-a-model)).
+
+### Add or change a dbt model
+
+1. Write the integration test first, in `tests/integration/test_dbt_staging.py` or
+   `test_dbt_marts.py`: the first build's rows on the fixture; a second build writes nothing; a
+   change writes only the expected rows (`rows_written_since`); no tombstone is left. For a new
+   mart, add it to `MARTS` in `test_dbt_marts.py`.
+2. Write the model by the rules in [dbt.md](dbt.md#writing-or-changing-a-model), and its tests in
+   `_staging.yml` or `_marts.yml`.
+3. A new model is a new asset: add its key to `test_assets_and_lineage` in
+   `tests/unit/test_definitions.py`. If it reads only reference tables, the set in
+   `test_a_failed_raw_check_holds_back_the_models_that_read_it` changes too.
+4. A model partitioned by a post-hook that the daily refresh changes belongs in `MAINTAINED`
+   (`maintenance.py`), so compaction covers it.
+5. Run one model against the test warehouse through the tests (`build(test_settings, "<model>")`),
+   not against `lakehouse`.
+6. A change that adds a column needs a full refresh of the model and its children in every
+   warehouse that has them, before the next plain build there.
+
+### Add an element to the reference list
+
+1. Add a line to `reference/ghcn_elements.csv`: `element,description,unit,scale`, from NOAA's
+   readme. `scale` turns the stored value into `unit`.
+2. Update `tests/unit/test_source.py::test_elements_sql`, which expects 10 rows.
+3. The next sync of `raw/ghcn_elements` (the daily reference refresh, or `make load`) inserts it,
+   and `stg_ghcn__elements` and `dim_element` each write that one row.
+
+Removing a line marks the element deleted, and `dim_element` deletes it. With ten elements, one
+removal is 10% of the live rows, above the guard's 5%: that sync needs a higher
+`max_delete_share` (reasoning from `sync.py`).
+
+The facts do not use a new element by themselves: `fct_daily_weather` counts only TMAX, TMIN, PRCP,
+SNOW and SNWD. Adding one there is a model change with a new column, which
+[EXERCISES.md](../EXERCISES.md) exercise 5 walks through.
+
+### Add a Dagster asset, check or schedule
+
+- **Where:** a module under `src/mini_lakehouse/defs/`. `definitions.py` loads every module there
+  (`dg.load_from_defs_folder`); module-level assets, jobs and schedules are picked up, and
+  resources come from the `@dg.definitions` function in `resources.py`.
+- **Writing to the lakehouse:** take the writer lock exactly once per asset, with
+  `with lakehouse.writer() as con:`. Never call `run_dbt` while holding it: it takes the lock
+  itself, and the lock is not reentrant.
+- **Keys:** a RAW asset's key is `[schema, table]`, the key the dbt source resolves to.
+- **Checks:** declare them with `dg.AssetCheckSpec(..., blocking=True)` in `check_specs`, and
+  return `dg.AssetCheckResult`s in the `MaterializeResult`. A blocking check that fails fails the
+  run, and `DBT_AFTER_UPSTREAM` holds back the dbt models that read an `ingestion` asset whose
+  check failed.
+- **Retries:** a `dg.RetryPolicy` retries every error; raise
+  `dg.Failure(description=..., allow_retries=False)` for errors a retry cannot fix.
+- **Schedules:** a schedule launches its own job only, whatever `RunRequest` says (Task 10 in spec
+  section 17), so two jobs on one cron need two schedules. Use `execution_timezone="UTC"`. A new
+  schedule does nothing until it is switched on in the UI.
+- **Tests:** `tests/unit/test_definitions.py` for keys, checks, schedules and automation;
+  `dg.materialize` in an integration test for the run itself. Then `uv run dg check defs` and
+  `uv run dg list defs`.
+
+### Upgrade a pinned version
+
+Pins: `duckdb==2.0.1`, `dbt-oss==2.0.11`, `dagster==1.13.31`, `dagster-dbt==0.29.31` in
+`pyproject.toml`; the images in `compose.yaml`. After changing a pin in `pyproject.toml`, `uv sync`
+updates `uv.lock`. Before using a flag, config key or function option the code does not already
+use, check `--help`, the docs or the installed source: several obvious ones do not exist on these
+versions.
+
+**DuckDB.** Python and dbt must run the same version (spec 6.5):
+
+1. Change `duckdb` in `pyproject.toml`, and `VERSION` and `SHA256` in `scripts/setup_driver.py`
+   (the SHA-256 of the release's `duckdb-shared-libs-linux-amd64.tar.gz`). Then `make setup`. With
+   only one of them changed, `check_driver` stops every dbt run.
+2. Re-derive the compaction model from the iceberg extension's source at the build the new version
+   installs (`rewrite_data_files_planner.cpp`): the size band (`REWRITE_MIN_FILE_BYTES`,
+   `REWRITE_MAX_FILE_BYTES` in `maintenance.py`), how older specs are grouped, whether a lone file
+   can be rewritten, and the options `iceberg_rewrite_data_files` accepts
+   ([postponed](postponed.md#smaller-items), the compaction check entry).
+3. Check what `iceberg_files`, `iceberg_snapshots`, `iceberg_metadata` and
+   `iceberg_partition_specs` return; the code and the tests read their columns.
+4. Run both suites. `test_dbt_runtime.py::test_dbt_runs_the_same_duckdb_as_python` checks the
+   version dbt really runs.
+
+**dbt-oss.**
+
+- Re-check each row of [dbt-oss 2.0.11 on this stack](dbt.md#dbt-oss-2011-on-this-stack). The
+  tests pin the important ones: the INTEGER storage (M3), `TZ=UTC` (R20), plain `dbt` stopping at
+  parse (F2), and writes-nothing for every model.
+- If dbt stops loading the system driver from `ADBC_DRIVER_PATH`, spec 6.5 gives the fallback:
+  pin Python to the DuckDB version dbt ships, and re-check what that version lacks.
+- Never install `dbt-core`, `dbt` or an adapter next to it.
+
+**Dagster and dagster-dbt.** Change the two pins together; the dev group's `dagster-dg-cli` and
+`dagster-webserver` are locked at the same Dagster version in `uv.lock`. dagster-dbt 0.29.31 is why
+Python stays below 3.14. Re-run `tests/unit/test_definitions.py`: it covers the automation
+condition, blocking checks, schedules and the run queue. Check the `dg launch` flags the Makefile
+and `backfill.py` use, and how `dbt_project.py` decides to parse (`DAGSTER_IS_DEV_CLI`,
+[dbt.md](dbt.md#under-dagster)).
+
+**The images** (`compose.yaml`):
+
+- **Lakekeeper:** one image for `lakekeeper-migrate` and `lakekeeper`.
+  `test_services.py::test_catalog_is_bootstrapped` asserts the version `0.15.1`. Re-check the
+  management API calls in `scripts/lakekeeper_setup.sh` and the credential-scope test.
+- **SeaweedFS:** 4.36 is the release Lakekeeper's own CI used; newer ones are untested
+  ([postponed](postponed.md#smaller-items)). Re-check the flags in `compose.yaml`, the IAM and STS
+  configuration, and the credential-scope test.
+- **Postgres:** the `pgdata` volume holds Lakekeeper's catalog. A new major version cannot use a
+  data folder from an older one without an upgrade or a dump and restore (Postgres's rule; not
+  tried here).
+- **curl:** runs only `scripts/lakekeeper_setup.sh`.
+
+Then update the version lists in [CLAUDE.md](../CLAUDE.md) and the README, and record new
+measurements in [measurements.md](measurements.md) if numbers change.

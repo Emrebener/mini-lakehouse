@@ -1,0 +1,390 @@
+# Operations
+
+The runbook: setting up a machine, running the lakehouse day to day, loading and backfilling,
+maintenance, looking inside, and what to do when something fails. How the parts work is in
+[architecture.md](architecture.md); measured times and sizes are in
+[measurements.md](measurements.md).
+
+Two warehouses exist on the measured machine: `lakehouse`, the main one (2024 to 2026, every
+layer), and `lakehouse_full` (the full history, RAW only). `lakehouse_full` is kept as the evidence
+for the full-history measurement: read it, don't write to it. Commands that write to `lakehouse`
+change what [measurements.md](measurements.md) describes.
+
+## First-time setup
+
+You need:
+
+- Linux on x86-64. The driver manifest names `linux_amd64`, and `scripts/setup_driver.py` refuses
+  anything else.
+- Docker with Compose, [uv](https://docs.astral.sh/uv/) and `openssl`.
+- Network access to the image registries, GitHub (the DuckDB library), DuckDB's extension
+  repository (`httpfs` and `iceberg` are installed on first use) and NOAA's bucket.
+- `seaweedfs.localhost` resolving to loopback on the host, because the catalog hands that endpoint
+  to every client. Check with `getent hosts seaweedfs.localhost`; if it prints nothing, add
+  `127.0.0.1 seaweedfs.localhost` to `/etc/hosts`.
+- Memory: the default build needs about 3 GiB for DuckDB next to about 2 GiB for SeaweedFS
+  ([measurements](measurements.md#memory)).
+
+Then, from the repository:
+
+```bash
+make setup   # .env (once, kept afterwards), uv sync, libduckdb 2.0.1 and its driver manifest
+make up      # Postgres, Lakekeeper, SeaweedFS; bootstraps the catalog; creates the warehouse lakehouse
+make load    # NOAA 2024 to the current year and the reference tables into RAW, then every dbt model
+make dev     # the Dagster UI on http://127.0.0.1:3000
+```
+
+- **`make setup`** runs `scripts/setup_env.sh`, `uv sync` and `scripts/setup_driver.py`. The first
+  writes `.env` with five random secrets (mode 600) and keeps an existing file ("`.env` already
+  exists, keeping it"). The last does nothing when the driver is already in place. Safe to run
+  again.
+- **`make up`** starts `db`, `lakekeeper` and `seaweedfs`, waits until they are healthy, then runs
+  the one-shot `lakekeeper-setup` in the foreground. It is safe to run again: the setup prints
+  "catalog already bootstrapped" and "warehouse lakehouse already exists".
+- **`make load`** runs three `dg launch` commands with `DAGSTER_HOME=.dagster_home`:
+  `raw/ghcn_daily` over `2024...<current UTC year>` in one run; the four reference tables in one
+  run; then `group:transform`, the dbt build. A failed run stops the rest. How long it took and what
+  it wrote: [measurements](measurements.md#default-years-2024-to-2026-make-load).
+- **Checks:** `uv run dg check defs` loads the code location; `uv run dg list defs` lists the
+  assets, checks, jobs, schedules, sensors and resources.
+
+## Daily operation
+
+`make dev` runs `dg dev` with `DAGSTER_HOME=.dagster_home`, where the run history lives. The UI is
+on http://127.0.0.1:3000, Dagster's default host and port. Schedules and sensors run only while it
+runs, and only once switched on in the UI:
+
+- the schedules `daily_refresh` and `daily_reference_refresh`, and the sensor
+  `default_automation_condition_sensor`, for the daily refresh;
+- the schedule `weekly_compaction`, for compaction.
+
+| When (UTC) | What runs |
+|---|---|
+| Every day at 12:00 | `daily_refresh` launches one run of `raw/ghcn_daily` for the previous and the current year; `daily_reference_refresh` launches one run of the four reference tables. The run queue runs them one after the other. |
+| After each RAW run | The sensor requests the dbt models whose RAW parents were updated and passed their checks. That is one dbt build, or two when a tick fell between the RAW runs. |
+| Sundays at 03:00 | `weekly_compaction` runs `compaction_job`: compaction where a partition needs it. |
+
+- **Why 12:00:** NOAA's files carried 09:00 to 10:00 UTC timestamps on the days checked
+  ([measurements](measurements.md), first section).
+- **A missed day needs no backfill.** Each sync covers a whole year, so the next run catches up.
+  Years before the previous one change only when backfilled.
+- **On 1 January**, restart `make dev`. The year partitions are fixed when the code location loads,
+  so a `make dev` started in the old year keeps syncing only the last year it knows. The new year
+  is skipped with a warning until NOAA publishes files for it.
+- **`make load` while `make dev` runs** has not been tried. The writer lock keeps them from
+  writing at the same time, but both use `.dagster_home`'s storage
+  ([postponed](postponed.md#smaller-items)).
+
+## Loading and backfilling
+
+| Command | What it does |
+|---|---|
+| `make load` | The default years and the reference tables, then every dbt model ([First-time setup](#first-time-setup)) |
+| `make backfill YEARS=1990...1999` | `raw/ghcn_daily` over a range of years, in one run, year by year, one commit each. Add `WAREHOUSE=<name>` for another warehouse. |
+| `make backfill-all WAREHOUSE=lakehouse_full` | Every year NOAA publishes, one run per range of consecutive years |
+
+- **The range** is `<first>...<last>` (`dg launch --partition-range`). Every year must be a
+  partition: 1750 to the current UTC year.
+- **In the main warehouse,** dbt builds STAGING and MARTS from all of RAW on the next build, merging
+  row by row. A few years are fine there; large ranges belong in a second warehouse. After a large
+  backfill into a warehouse that has dbt models, rebuild with `make full-refresh` rather than a
+  merge ([dbt.md](dbt.md#--full-refresh)).
+- **A year without files** fails the run with `SourceError` ("year 1751: no source files: ..."),
+  except the current UTC year, which is skipped. NOAA has no files for 1751 to 1762
+  ([measurements](measurements.md#noaa-has-no-files-for-1751-to-1762)), which is why
+  `make backfill-all` exists.
+- **`make backfill-all`** lists the years the source has files for, launches
+  `dg launch --assets raw/ghcn_daily --partition-range <first>...<last>` for each range of
+  consecutive years, and stops at the first range that fails ("`<first>...<last>` failed with exit
+  code `<n>`; later ranges were not launched."). It refuses the main warehouse unless
+  `ARGS=--into-main` is given, and says how to use a second one. `ARGS=--dry-run` prints the plan
+  ("`<root>: <n> years with files, in <k> ranges: ...`") and launches nothing; it needs no flag for
+  the main warehouse. A source that lists no years fails with "... is GHCN_SOURCE_ROOT right?".
+- **A run that fails part-way** keeps the years before the failure: each was its own commit. Dagster
+  records no materialization for them ([postponed](postponed.md#smaller-items)). Launching the same
+  range again compares those years and writes nothing for them.
+
+## Second warehouses
+
+```bash
+make warehouse NAME=lakehouse_full   # letters, digits, '_' and '-'; safe to run twice
+```
+
+It runs `scripts/lakekeeper_setup.sh NAME` in Compose: the same storage profile as `lakehouse`,
+with the bucket prefix `NAME/`.
+
+- **`make backfill` and `make backfill-all`** take `WAREHOUSE=<name>`. For any warehouse but
+  `lakehouse` they set `LAKEHOUSE_WAREHOUSE=<name>` and
+  `DAGSTER_HOME=.dagster_homes/<name>`, with a copy of `.dagster_home/dagster.yaml`, so the main
+  Dagster instance's partitions keep matching the main warehouse.
+- **Everything else** takes the warehouse from `LAKEHOUSE_WAREHOUSE`: `env LAKEHOUSE_WAREHOUSE=<name>
+  uv run python` for queries, the dbt wrapper, `make compact`, `make full-refresh`. `make load` and
+  `make dev` always use `.dagster_home`; to run Dagster against another warehouse, set
+  `DAGSTER_HOME` too, as [EXERCISES.md](../EXERCISES.md) exercise 0 does for its practice
+  warehouse.
+- **Which warehouses exist:** `curl -fsS http://127.0.0.1:8181/management/v1/warehouse`.
+- **Removing one:** there is no Make target. The integration tests' teardown drops every table and
+  namespace, then calls `DELETE /management/v1/warehouse/<id>` (`tests/integration/conftest.py`);
+  [EXERCISES.md](../EXERCISES.md#when-you-are-done) does the same for its practice warehouse. The
+  warehouse's files stay in the bucket
+  ([postponed](postponed.md#files-of-dropped-tables-and-deleted-warehouses)).
+
+## Compaction
+
+```bash
+make compact              # the tables that need it, and why
+make compact ARGS=--all   # every maintained table, every file
+```
+
+`python -m mini_lakehouse.maintenance` takes the writer lock and checks the four maintained tables
+(`raw.ghcn_daily`, `staging.stg_ghcn__observations`, `marts.fct_daily_weather`,
+`marts.fct_station_month`) in the warehouse `LAKEHOUSE_WAREHOUSE` names. It prints one line per
+table, in one of these forms:
+
+```
+lake.raw.ghcn_daily: no compaction needed
+lake.marts.fct_station_month: skipped, the table does not exist yet
+lake.marts.fct_daily_weather: data files <n> -> <n>, delete files <n> -> <n>, <bytes> bytes rewritten, every file into the default partition spec (<reasons>)
+```
+
+", every file into the default partition spec" appears when the whole table was rewritten. The
+reasons are the rules a partition crossed, such as `1 data file of an older partition spec` or
+`2 partitions with at least 10% of their rows deleted`; a forced run shows `(forced)` instead.
+Real runs: [measurements](measurements.md#compaction-make-compact).
+
+- **When a table needs it,** and why the rule is per partition:
+  [architecture.md](architecture.md#compaction-and-storage-growth). The thresholds are
+  `LAKEHOUSE_COMPACT_DELETE_SHARE`, `LAKEHOUSE_COMPACT_DELETE_FILES` and
+  `LAKEHOUSE_COMPACT_SMALL_FILES` ([Settings](#settings)).
+- **What it costs:** every rewrite leaves the replaced files in the store
+  ([measurements](measurements.md#what-a-round-costs-and-the-thresholds-after-the-final-review)).
+  `ARGS=--all` rewrites every file of all four tables.
+- **A lone data file keeps its delete files.** The rewrite, as `make compact` calls it, never
+  rewrites a partition's single data file, so such delete files do not count, and reads still
+  apply them ([measurements](measurements.md#why-a-lone-data-file-keeps-its-delete-files)).
+
+## Full refresh
+
+```bash
+make full-refresh
+```
+
+It runs `uv run python -m mini_lakehouse.dbt_runtime build --full-refresh`: every model is rebuilt
+from scratch into a new table and swapped in. Use it after a large backfill. After adding a column
+to a model, rebuild only that model and its children:
+`uv run python -m mini_lakehouse.dbt_runtime build --full-refresh --select <model>+`.
+
+Each rebuilt model's snapshot history starts again, its old files stay in the store, and a
+partitioned model's new file is in partition spec 0, so the next `make compact` rewrites it
+([dbt.md](dbt.md#--full-refresh)). Its output appears only when dbt exits. It has run only on the
+test fixture.
+
+## Settings
+
+Everything is read from the environment by `Settings.from_env()` (`src/mini_lakehouse/settings.py`).
+Prefix a command with `env NAME=value` to change one.
+
+| Variable | Default | What it controls |
+|---|---|---|
+| `LAKEHOUSE_CATALOG_URI` | `http://localhost:8181/catalog` | The Iceberg REST endpoint, for Python and dbt |
+| `LAKEHOUSE_WAREHOUSE` | `lakehouse` (empty also means `lakehouse`) | The warehouse every command uses |
+| `GHCN_SOURCE_ROOT` | `s3://noaa-ghcn-pds` | Where NOAA's files are read; a local folder in NOAA's layout works too |
+| `LAKEHOUSE_MEMORY_LIMIT` | `3GB` | DuckDB's memory limit, in Python and in dbt |
+| `LAKEHOUSE_THREADS` | `4` | DuckDB's threads, in Python and in dbt. At 3GB, 6 threads ran dbt's `unique` test on `fct_daily_weather` out of memory in 3 of 4 runs ([measurements](measurements.md#why-the-dbt-build-ran-out-of-memory-and-the-fix)). |
+| `LAKEHOUSE_LOCK_PATH` | `.lakehouse.lock` in the repository | The writer lock file |
+| `LAKEHOUSE_MAX_DELETE_SHARE` | `0.05` | The sync's guard: the largest share of a scope's live rows one sync may mark deleted |
+| `LAKEHOUSE_COMPACT_DELETE_SHARE` | `0.10` | A partition needs compaction when its position-delete rows reach this share of its data rows |
+| `LAKEHOUSE_COMPACT_DELETE_FILES` | `100` | ... or when it holds this many delete files |
+| `LAKEHOUSE_COMPACT_SMALL_FILES` | `100` | ... or more than this many data files under 16 MiB |
+
+The `lakehouse` Dagster resource can override `warehouse`, `lock_path` and `max_delete_share` for
+one run, through its config. DuckDB in Python spills to `.tmp/` in the repository
+(`lakehouse.connect`). The Makefile's own variables are `YEARS`, `WAREHOUSE`, `NAME` and `ARGS`,
+and it sets `DAGSTER_HOME`.
+
+## Looking inside the lakehouse
+
+Reads need no lock. Start a Python session with the pipeline's own connection:
+
+```bash
+uv run python                                       # the main warehouse
+env LAKEHOUSE_WAREHOUSE=lakehouse_full uv run python   # another warehouse
+```
+
+```python
+from mini_lakehouse.lakehouse import connect
+from mini_lakehouse.settings import Settings
+
+con = connect(Settings.from_env())
+con.sql("select table_schema, table_name from information_schema.tables where table_catalog = 'lake' order by all")
+```
+
+`con.sql(...)` prints as a table in the session. Use `con.sql(...).fetchall()` for values: after a
+`con.execute(...).fetchone()`, the next `con.sql` fails with "connection has an unfinished result".
+
+Every query below was run read-only against the main warehouse on 2026-12-03. Pass each to
+`con.sql("...")`.
+
+**Snapshots of a table** (`timestamp_ms` is UTC; `summary` has the counts of each commit):
+
+```sql
+select sequence_number, snapshot_id, timestamp_ms, operation
+from iceberg_snapshots(lake.raw.ghcn_daily)
+order by sequence_number
+```
+
+**Snapshot count and latest snapshot of every table:**
+
+```python
+for schema, name in con.sql(
+    "select table_schema, table_name from information_schema.tables "
+    "where table_catalog = 'lake' order by all"
+).fetchall():
+    print(schema, name, con.sql(
+        f"select count(*) as snapshots, arg_max(snapshot_id, sequence_number) as latest "
+        f"from iceberg_snapshots(lake.{schema}.{name})"
+    ).fetchall())
+```
+
+**A table's files.** `content` is 0 for data files and 1 for position-delete files;
+`record_count` of a delete file is the rows it deletes.
+
+```sql
+select content, count(*) as files, sum(record_count) as records, sum(file_size_in_bytes) as bytes
+from iceberg_files(lake.raw.ghcn_daily)
+group by content order by content
+```
+
+**Files by partition and partition spec.** A `year` partition value counts years since 1970
+(54 is 2024).
+
+```sql
+select spec_id, partition, content, count(*) as files, sum(record_count) as records,
+    sum(file_size_in_bytes) as bytes
+from iceberg_files(lake.marts.fct_daily_weather)
+group by all order by all;
+
+select * from iceberg_partition_specs(lake.marts.fct_daily_weather);
+```
+
+**A table as it was** (time travel), by snapshot ID or by time:
+
+```sql
+select count(*) from lake.raw.ghcn_daily at (version => <snapshot_id>);
+
+select count(*) from lake.raw.ghcn_daily
+at (timestamp => timestamptz '2026-12-02 05:23:00+00');
+```
+
+**Rows per layer, and live rows in RAW:**
+
+```sql
+select 'raw.ghcn_daily' as table_name, count(*) as rows from lake.raw.ghcn_daily
+union all select 'staging.stg_ghcn__observations', count(*) from lake.staging.stg_ghcn__observations
+union all select 'marts.fct_daily_weather', count(*) from lake.marts.fct_daily_weather
+union all select 'marts.fct_station_month', count(*) from lake.marts.fct_station_month;
+
+select year(obs_date) as year, count(*) as rows,
+    count(*) filter (where _deleted_at is null) as live
+from lake.raw.ghcn_daily
+group by 1 order by 1;
+```
+
+**What the last syncs changed, and the dbt watermarks:**
+
+```sql
+select _updated_at, count(*) as rows
+from lake.raw.ghcn_daily
+group by 1 order by 1 desc limit 5;
+
+select (select max(_updated_at) from lake.staging.stg_ghcn__observations) as staging_watermark,
+    (select max(_updated_at) from lake.marts.fct_daily_weather) as daily_watermark;
+```
+
+**One station's recent months** (`USW00094728` is New York's Central Park):
+
+```sql
+select month_start, avg_tmax_c, avg_tmin_c, total_prcp_mm
+from lake.marts.fct_station_month
+where station_id = 'USW00094728'
+order by month_start desc limit 3
+```
+
+Rows a build wrote since a given snapshot: [dbt.md](dbt.md#checking-that-a-build-writes-nothing).
+
+The services and the bucket, read-only:
+
+```bash
+docker compose ps
+docker compose logs --tail 200 lakekeeper
+curl -fsS http://127.0.0.1:8181/management/v1/info        # "bootstrapped", "version"
+curl -fsS http://127.0.0.1:8181/management/v1/warehouse   # the warehouses and their profiles
+docker compose exec -T seaweedfs du -sb /data             # the store's volume, in bytes
+echo "fs.du /buckets/lakehouse/warehouse" | docker compose exec -T seaweedfs weed shell   # one warehouse's folder
+echo "fs.ls /buckets/lakehouse" | docker compose exec -T seaweedfs weed shell             # every folder in the bucket
+```
+
+## Troubleshooting
+
+| Symptom | Cause | What to do |
+|---|---|---|
+| ``DriverMismatch: ... Run `make setup`.`` before any dbt run | The DuckDB library for dbt is missing, broken, or not the version of the `duckdb` package | `make setup`. If you changed the `duckdb` pin, change `scripts/setup_driver.py` with it ([development.md](development.md#upgrade-a-pinned-version)). The messages: [dbt.md](dbt.md#the-driver). |
+| ``LakehouseUnavailable: Cannot attach warehouse '<name>' at <uri>. Are the services running? Try `make up`. (...)`` | Nothing answers at the catalog URI | `docker compose ps`, then `make up`. Any other attach error, such as an unknown warehouse name, comes as a plain DuckDB error without this hint: check `LAKEHOUSE_WAREHOUSE` and the warehouse list. |
+| `<label>: <n> of <m> live rows would be deleted (guard: 5%). Nothing was written.` (`DeleteGuardError`, not retried) | The source lost more than the guard's share of a scope's live rows: a truncated download, or a real mass withdrawal | Check the run's `source_files` and `source_bytes` against earlier runs. If the removal is real, sync that scope once with a higher share: the `lakehouse` resource's `max_delete_share` in the run config, or `LAKEHOUSE_MAX_DELETE_SHARE` ([EXERCISES.md](../EXERCISES.md) exercise 2 shows both). |
+| `SourceError`: `year <y>: no source files: ...`, `the source is empty`, `... have a null key`, `duplicate keys in the source ...`, `... fall outside the scope ...`, `cannot read the source: ...`, `key column(s) missing from the source: ...` (not retried) | The source breaks a rule the sync checks before writing; or `GHCN_SOURCE_ROOT` points at the wrong place; or a past year has no files | Nothing was written. For missing years use `make backfill-all`. For a broken file at NOAA, the next republish may fix it: run again then. |
+| `TimeoutError: Another writer holds <path>/.lakehouse.lock; gave up after 600s.` | Another writer held the lock for 10 minutes: a Dagster run, `make load`, `make backfill`, `make compact`, `make full-refresh` or a dbt wrapper call | `fuser -v .lakehouse.lock` lists the processes that have the file open: the writer and any waiting. Let it finish. Do not delete the lock file while a writer runs: a new file would let a second writer in (reasoning from how `flock` works). In a RAW asset, the retry policy retries this error up to three times ([postponed](postponed.md#smaller-items), M5). |
+| ``Run dbt as `uv run python -m mini_lakehouse.dbt_runtime <dbt args>`, not plain dbt: ...`` | `dbt` was run directly | Use the wrapper ([dbt.md](dbt.md#how-dbt-is-run)). |
+| The `unique` test on `fct_daily_weather.daily_weather_id` runs out of memory; `fct_station_month` and its tests are skipped | DuckDB has too little memory for the test, or more threads than it can afford | Keep `LAKEHOUSE_THREADS` at 4 and `LAKEHOUSE_MEMORY_LIMIT` at 3GB or more, free memory on the host, and build again ([measurements](measurements.md#why-the-dbt-build-ran-out-of-memory-and-the-fix)). |
+| A run fails with "blocking asset check failed"; `make load` stops before dbt; the sensor holds back the models that read that table | `live_rows_match_source` or `no_duplicate_live_keys` failed after the sync committed | The rows are written. Read the check's `detail` metadata in the UI: per year, live and source rows, or duplicated keys. Find duplicates with the query below this table. dbt waits until a later run of that asset passes its checks. |
+| Reading or writing table files fails with `IO Error: Could not resolve hostname error for HTTP HEAD to 'http://seaweedfs.localhost:8333/...'` (attaching still works: it only talks to port 8181) | The host does not resolve `*.localhost` to loopback | `getent hosts seaweedfs.localhost`; add `127.0.0.1 seaweedfs.localhost` to `/etc/hosts`. The message form was checked with another name that does not resolve. |
+| `year <y>: NOAA has no files for it yet; skipped.` (a warning; the run succeeds) | The current UTC year has no files at NOAA yet | Nothing: the next run after NOAA publishes picks it up. |
+| A backfill range stops at one year | That year failed (see `SourceError` above); the years before it are committed | Fix the cause and launch the same range again: the committed years write nothing. `make backfill-all` stops at the first failed range. |
+| `make backfill-all` prints "Not loading the full history into `lakehouse`, the main warehouse." | The main warehouse is refused by default | Use `WAREHOUSE=<second warehouse>`, or `ARGS=--into-main` if you mean it. |
+| `Binder Error: Table "<model>" does not have a column with name "<column>"` in a dbt build | A column was added to an incremental model | `uv run python -m mini_lakehouse.dbt_runtime build --full-refresh --select <model>+` ([dbt.md](dbt.md#adding-a-column-to-a-model)) |
+| `make up` fails, or the services are unhealthy | A service did not start | `docker compose ps` and `docker compose logs --tail 200 <service>`. `make down` then `make up` restarts them; the volumes stay. |
+
+Duplicated live keys in one year of `raw.ghcn_daily`:
+
+```sql
+select station_id, obs_date, element, count(*) as live_rows
+from lake.raw.ghcn_daily
+where _deleted_at is null and year(obs_date) = 2025
+group by all
+having count(*) > 1
+```
+
+Not covered because never seen: a run that outlives its one-hour storage credentials
+([postponed](postponed.md#runs-that-outlast-their-storage-credentials)).
+
+## Storage
+
+**What grows, and nothing shrinks** ([architecture.md](architecture.md#compaction-and-storage-growth)):
+every commit adds metadata files; every write adds data or delete files; compaction and full
+refreshes leave the files they replace; dropped tables and deleted warehouses leave all their
+files; each integration test session leaves a `test_<hex>/` folder in the bucket. Snapshot expiry
+frees nothing ([postponed](postponed.md#snapshot-expiry-and-orphan-file-cleanup)).
+
+**Safe to delete** on the host:
+
+| Path | What it is | Effect of deleting it |
+|---|---|---|
+| `.tmp/` | DuckDB's spill folder | None, while no pipeline process runs |
+| `dbt_project/target/`, `dbt_project/logs/` | dbt's compiled project and logs | The next `dg` command, test session or `dbt_runtime parse` writes the manifest again |
+| `.drivers/` | The DuckDB library and its manifest | dbt runs stop with `DriverMismatch` until `make setup` downloads it again |
+| `.dagster_home/` except `dagster.yaml`, and `.dagster_homes/` | Dagster's instances: run history, partition status, and which schedules and sensors are switched on | All of that is gone; the data in the lakehouse is not |
+
+**Not safe to delete:**
+
+- **`.env`.** Lakekeeper stores the warehouse credential encrypted with
+  `LAKEKEEPER_PG_ENCRYPTION_KEY`, and the key pair must match SeaweedFS's IAM file and the
+  credential registered in the catalog. A new `.env` locks the catalog out of its own data
+  (`scripts/setup_env.sh`).
+- **The Docker volumes** `mini-lakehouse_pgdata` (the catalog) and `mini-lakehouse_seaweed-data`
+  (every file of every warehouse). `make down` keeps them; `docker compose down -v` would delete
+  them.
+- **`.lakehouse.lock`** while a writer runs (see Troubleshooting).
+- **Anything inside a live table's folder in the bucket.** Files that only old snapshots or
+  dropped tables reference could be freed by a cleanup that is not written yet
+  ([postponed](postponed.md#snapshot-expiry-and-orphan-file-cleanup)); deleting by hand is
+  described, untested, in
+  [postponed](postponed.md#files-of-dropped-tables-and-deleted-warehouses).

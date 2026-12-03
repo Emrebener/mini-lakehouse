@@ -124,11 +124,23 @@ updates and deletes between two dates.
 
 ## Skipping unchanged years by checksum
 
-- **Why it waits:** it is only worth building if NOAA's checksums are stable for unchanged data.
+- **Why it waits:** the daily sync works without it; this would only save the time spent comparing
+  years that did not change (40 to 66 s for each unchanged year, `docs/measurements.md`).
 - **Known (run):** NOAA rewrote 14,282 of its 14,292 yearly Parquet files on 2026-11-30, including
   the year 1950, so timestamps say nothing. The ETags are plain MD5 values.
-- **Next step:** compare a later listing with the one saved on 2026-11-30 at
-  `spike/data/source_listing_2026-11-30.tsv` (outside version control).
+- **Known (run, 2026-12-03):** the listing saved on 2026-11-30 (before that day's republish was
+  over) was compared with a listing taken on 2026-12-03 01:47 UTC, whose newest file is dated
+  2026-12-01 10:25.
+  - **Names:** a republish writes new file names. Only 10 of the 14,292 keys survived, all from
+    2025-01-14, so a per-key comparison finds nothing.
+  - **Content:** comparing each year's sorted (element, ETag) pairs instead, 256 of the 265 years
+    were identical. The 9 that changed were 1972, 1976, 2003, 2004, 2010, 2021, 2024, 2025 and
+    2026: old years do change too.
+  - **Consequence:** a per-year fingerprint built from the listing (no file is read) would let the
+    sync skip about 96% of years on a day like this. It must be built from ETags grouped by year
+    and element, never from file names or timestamps.
+  - The 2026-11-30 listing was deleted with the spike on 2026-12-03; the comparison above is its
+    record.
 
 ## Iceberg format version 3
 

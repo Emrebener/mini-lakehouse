@@ -90,7 +90,8 @@ Success criterion 3. Run right after, 05:16:31 to 05:20:08.
 NOAA rewrites every yearly file every day, so the files do not say what changed. To see what one
 day changes in a past year, NOAA's 2025 files as of 2026-12-02 07:07 UTC were compared with the
 copy of 2025 that the spike made on 2026-11-30 at 16:50 UTC (`spike/data/ghcn_2025.parquet`,
-outside version control, written after that day's republish). The comparison used the sync's own
+written after that day's republish; outside version control, and deleted with the spike on
+2026-12-03). The comparison used the sync's own
 code, `validate_source` and `compute_changes` from `changes.py`, in a local DuckDB file with a 2GB
 limit and 4 threads. The lakehouse was not involved. It took 37.5 s in all: 10.7 s to copy NOAA's
 127 files (117,198,901 bytes) and 18.7 s for the change set. Largest process 2.25 GiB.

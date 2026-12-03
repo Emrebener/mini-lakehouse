@@ -2,8 +2,8 @@
 
 Numbers from real runs against NOAA's public bucket, taken on 2026-12-02 between 04:56 and
 07:08 UTC, and from checks made on the stack until 07:49 UTC (the section "Checks made while
-writing the docs"). Every number below comes from a command that was run; anything not measured
-says so.
+writing the docs"; its test-suite counts were taken again on 2026-12-03). Every number below
+comes from a command that was run; anything not measured says so.
 NOAA republishes its yearly files daily, at about 09:00 to 10:00 UTC on the days seen before;
 every run here finished before 09:00. On 2026-12-02 it had not republished by 11:30 UTC (see
 [A real increment](#a-real-increment-not-measured-on-2026-12-02)).
@@ -489,9 +489,9 @@ large tables after about 100 days of daily changes.
 
 ## Checks made while writing the docs
 
-Run on 2026-12-02 between 06:59 and 07:49 UTC, on the same machine, mostly in throwaway
-warehouses (`test_<8 hex>`, created with `create_warehouse` from `tests/integration/conftest.py`
-and deleted afterwards). None of them wrote to the main warehouse.
+Run on 2026-12-02 between 06:59 and 07:49 UTC (the test suites again on 2026-12-03), on the
+same machine, mostly in throwaway warehouses (`test_<8 hex>`, created with `create_warehouse` from
+`tests/integration/conftest.py` and deleted afterwards). None of them wrote to the main warehouse.
 
 ### Vended credentials
 
@@ -535,10 +535,14 @@ its one data file was in partition spec 0. Not run on the default years.
 
 ### The test suites
 
-`make test` and `make test-integration` before the last documentation commit, at 07:49 UTC:
+`make test` and `make test-integration` on 2026-12-03 at 01:49 UTC, at commit 11c7cd3, against
+the running services. The times are pytest's own:
 
-- unit: 56 passed in 5.11 s;
-- integration: 51 passed in 87.33 s, against the running services.
+- unit: 82 passed in 5.58 s;
+- integration: 57 passed in 79.46 s.
+
+The first count, on 2026-12-02 at 07:49 UTC, was 56 unit tests in 5.11 s and 51 integration tests
+in 87.33 s; tests were added in the final review.
 
 ## A real increment: not measured on 2026-12-02
 

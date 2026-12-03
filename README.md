@@ -348,11 +348,21 @@ Other limitations:
   tests; the other starts the services and runs the integration tests, with
   `GHCN_SOURCE_ROOT=/nonexistent` so that a test reading the real source would fail.
 
-On 2026-12-02: 56 unit tests in 5 s, and 51 integration tests in 87 s, on the measured machine
+On 2026-12-03: 82 unit tests in 5.6 s, and 57 integration tests in 79 s, on the measured machine
 ([measurements](docs/measurements.md#the-test-suites)).
 
 ## Documents
 
+[docs/README.md](docs/README.md) lists every document, with what it covers and who it is for.
+
+- [Architecture](docs/architecture.md): the services, the access model, the tables, the sync step
+  by step, how changes and deletions flow, the Dagster wiring, and compaction.
+- [The dbt project](docs/dbt.md): how dbt is run, every model and test, the patterns, and what
+  dbt-oss 2.0.11 does differently on this stack.
+- [Operations](docs/operations.md): setup, daily runs, backfills, maintenance, queries for looking
+  inside, and troubleshooting.
+- [Development](docs/development.md): the test suites, CI, and recipes for common changes and
+  upgrades.
 - [Design spec](docs/superpowers/specs/2026-11-30-mini-lakehouse-design.md): goals, alternatives,
   verified facts, and what changed during the build.
 - [Implementation plan](docs/superpowers/plans/2026-12-01-mini-lakehouse.md).

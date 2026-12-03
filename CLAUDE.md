@@ -4,8 +4,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A self-hosted Apache Iceberg lakehouse on NOAA's GHCN-Daily weather data, built to learn data
-engineering and to show it: a portfolio piece the owner must be able to explain in an interview.
+A self-hosted Apache Iceberg lakehouse on NOAA's GHCN-Daily weather data: a portfolio piece that
+the owner must be able to explain in an interview.
 
 - **RAW:** a Python sync (`src/mini_lakehouse/sync.py`, DuckDB 2.0.1) compares each year of NOAA's
   files, the reference files and the committed `reference/ghcn_elements.csv` with the table, and

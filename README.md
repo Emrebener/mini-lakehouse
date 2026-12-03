@@ -16,8 +16,7 @@ to 2026, 10.0 GB. Both were loaded from NOAA on 2026-12-02 ([measurements](docs/
 
 ## Why it exists
 
-It is a learning project and a portfolio piece, for a developer moving from full-stack and DevOps
-work into data engineering. It makes these ideas concrete, and each claim below points to a test or
+It is a portfolio project. It makes these ideas concrete, and each claim below points to a test or
 a measurement:
 
 - **An open table format (Apache Iceberg):** atomic commits, time travel, schema evolution, and

@@ -713,6 +713,9 @@ out. Numbers come from [docs/measurements.md](../../measurements.md).
   `compose wait` raced with a setup job that had already exited.
 - **R7** (abd26ed): the CI unit job also downloads the DuckDB library and writes the driver
   manifest, because the unit tests parse the dbt project and dbt always runs with the manifest.
+  *Note, 2026-12-03:* the step is not needed for that reason: `dbt parse` loads no DuckDB driver
+  (tested with an empty `ADBC_DRIVER_PATH` and an empty cache; see `docs/development.md`). The
+  step stays so CI installs the driver the way `make setup` does.
 
 **RAW and the sync**
 

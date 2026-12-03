@@ -84,9 +84,10 @@ Only Lakekeeper holds a long-lived storage key. No engine is given one.
   storage credential. Lakekeeper stores that credential encrypted with
   `LAKEKEEPER_PG_ENCRYPTION_KEY`.
 - **Who else reads the key.** The `seaweedfs` container gets it as `AWS_ACCESS_KEY_ID` and
-  `AWS_SECRET_ACCESS_KEY`. The integration tests' `create_warehouse`
-  (`tests/integration/conftest.py`) reads it from `.env` on the host to register their throwaway
-  warehouses. Nothing else does.
+  `AWS_SECRET_ACCESS_KEY`, and the one-shot `lakekeeper-setup` container as `SEAWEED_ACCESS_KEY`
+  and `SEAWEED_SECRET_KEY`, to register it. The integration tests' `create_warehouse`
+  (`tests/integration/conftest.py`) reads it from `.env` on the host, for the same purpose. No
+  engine is given it.
 - **Engines attach with no storage settings.** The sync attaches with
   `ATTACH '<warehouse>' AS lake (TYPE iceberg, URI '<catalog URI>', AUTHORIZATION_TYPE 'none')`
   (`lakehouse.connect`). dbt attaches through `dbt_project/catalogs.yml`
@@ -225,9 +226,10 @@ flowchart TD
 
    The compared columns are every source column that is not part of the key.
 5. **Guard.** If the rows to mark deleted are more than `max_delete_share` of the scope's live
-   rows, it raises `DeleteGuardError` and writes nothing. The default is 0.05
-   (`LAKEHOUSE_MAX_DELETE_SHARE`). `allow_mass_delete=True` overrides it from Python; in Dagster,
-   the `lakehouse` resource's `max_delete_share` or the environment variable does.
+   rows, it raises `DeleteGuardError` and writes nothing. The share comes from
+   `LAKEHOUSE_MAX_DELETE_SHARE` (default in [operations.md](operations.md#settings)).
+   `allow_mass_delete=True` overrides the guard from Python; in Dagster, the `lakehouse`
+   resource's `max_delete_share` or the environment variable raises the share.
 6. **Nothing to do.** An empty change set writes nothing.
 7. **Apply** the change set with one `MERGE` (one commit). Inserted rows get all three stamps; an
    update sets the source values, clears `_deleted_at` and sets `_updated_at`; a deletion sets
@@ -308,7 +310,7 @@ Details and the rules for writing a model: [dbt.md](dbt.md#patterns).
 |---|---|---|---|---|
 | `raw/ghcn_daily` | `ingestion` | `YEARS`: one per year from 1750 to the current UTC year, fixed when the code location loads. `BackfillPolicy.single_run()`: a range of years is one run that syncs them in order, one commit each. | 3, from 10 s, exponential | `live_rows_match_source`, `no_duplicate_live_keys` (blocking) |
 | `raw/ghcn_stations`, `raw/ghcn_countries`, `raw/ghcn_states`, `raw/ghcn_elements` | `ingestion` | none | 3, from 10 s, exponential | the same two (blocking) |
-| `staging/...` and `marts/...`, the seven dbt models | `transform` | none | none | the 25 dbt tests |
+| `staging/...` and `marts/...`, the seven dbt models | `transform` | none | none | the dbt tests ([dbt.md](dbt.md#tests)) |
 
 - **Lineage.** dbt models are keyed `[schema, name]`. The dbt source `raw`
   (`dbt_project/models/staging/_ghcn__sources.yml`) makes `raw.ghcn_daily` the asset
@@ -422,9 +424,10 @@ So dbt runs DuckDB 2.0.1 too, the version pinned in `pyproject.toml`:
    the ADBC driver manifest `.drivers/manifests/duckdb.toml`.
 2. Every dbt invocation runs with `ADBC_DRIVER_PATH=.drivers/manifests`. dbt looks for a system
    driver named `duckdb` there before it falls back to its own.
-3. `dbt_runtime.check_driver` runs before every dbt invocation, in `run_dbt` and in the dbt
-   asset. It raises `DriverMismatch` when the manifest is missing or broken, or when the library's
-   `duckdb_library_version()` differs from the Python package's `duckdb.__version__`.
+3. `dbt_runtime.check_driver` runs before every `run_dbt` call and every run of the dbt asset
+   (not before `prepare`'s `dbt parse`, which loads no driver). It raises `DriverMismatch` when
+   the manifest is missing or broken, or when the library's `duckdb_library_version()` differs
+   from the Python package's `duckdb.__version__`.
 
 The Python version and the library version must change together: `duckdb` in `pyproject.toml`,
 and `VERSION` and `SHA256` in `scripts/setup_driver.py`
@@ -450,21 +453,21 @@ rules:
   size band (under 75% or over 180% of its 512 MiB target, `REWRITE_MIN_FILE_BYTES` and
   `REWRITE_MAX_FILE_BYTES`), or one file over the band.
 - **A reachable partition needs compaction** when its position-delete rows reach
-  `LAKEHOUSE_COMPACT_DELETE_SHARE` (0.10) of its data rows, when it holds
-  `LAKEHOUSE_COMPACT_DELETE_FILES` (100) delete files, or when it holds more than
-  `LAKEHOUSE_COMPACT_SMALL_FILES` (100) data files under 16 MiB (and at least two, so they can be
-  merged; R27). A table-wide count would start a round about every week under the daily refresh
-  (F1).
+  `LAKEHOUSE_COMPACT_DELETE_SHARE` of its data rows, when it holds `LAKEHOUSE_COMPACT_DELETE_FILES`
+  delete files, or when it holds more than `LAKEHOUSE_COMPACT_SMALL_FILES` data files under
+  16 MiB (and at least two, so they can be merged; R27). The defaults are in
+  [operations.md](operations.md#settings). A table-wide count would start a round about every
+  week under the daily refresh (F1).
 - **Files of an older partition spec always count** (R32). `stg_ghcn__observations` and
   `fct_daily_weather` are partitioned by a post-hook after their first build, so that build's file
   is in spec 0. Such a table is rewritten once, every file, into the default spec
-  (`rewrite_all => true, output_spec_id => <default>`). A `--full-refresh` puts it back in spec 0.
+  (`rewrite_all => true, output_spec_id => <default>`). A `--full-refresh` puts it back in spec 0
+  ([dbt.md](dbt.md#--full-refresh)).
 
 `compact` passes the same size band to the rewrite (`min_input_files => 2`), then counts the files
 again from `iceberg_files`, so the report says what is left, not what the rewrite claims.
 `compact`, `compact_all` and `needs_compaction` take a `Thresholds`; without one they read the
-thresholds from the environment. `compact` does not take the writer lock; `maintenance.main`
-(`make compact`) and the Dagster op do.
+thresholds from the environment.
 
 **Storage only grows.** Nothing in this stack has been seen to delete a file:
 

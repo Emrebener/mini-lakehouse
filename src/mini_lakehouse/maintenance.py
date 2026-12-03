@@ -41,7 +41,7 @@ class CompactionResult:
     delete_files_after: int
     bytes_rewritten: int
     every_file: bool  # the whole table was rewritten: forced, or out of an older spec
-    reasons: tuple[str, ...] = ()  # why it was needed; empty when forced
+    reasons: tuple[str, ...] = ()  # the rules a partition crossed; empty when none did (forced)
 
 
 @dataclass(frozen=True)

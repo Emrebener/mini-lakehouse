@@ -21,17 +21,20 @@ uv run python -m mini_lakehouse.dbt_runtime <dbt args>
 4. prints dbt's output when dbt exits (it is captured, so nothing shows until then:
    [postponed](postponed.md#smaller-items), M10) and returns dbt's exit code.
 
-Commands used with the wrapper (each has been run: by the tests, for
-[measurements.md](measurements.md), or while writing this guide):
+Commands used with the wrapper:
 
 ```bash
-uv run python -m mini_lakehouse.dbt_runtime build --select stg_ghcn__stations
+uv run python -m mini_lakehouse.dbt_runtime build --select <model>
 uv run python -m mini_lakehouse.dbt_runtime build --full-refresh      # what make full-refresh runs
 uv run python -m mini_lakehouse.dbt_runtime test --select unique_fct_daily_weather_daily_weather_id
 uv run python -m mini_lakehouse.dbt_runtime ls --select stg_ghcn__stations+ --resource-type model
 uv run python -m mini_lakehouse.dbt_runtime show --inline "select version() as duckdb_version"
 uv run python -m mini_lakehouse.dbt_runtime parse
 ```
+
+The last three were run while writing this guide. The integration tests run `build --select
+<models>` through `run_dbt` (the `build` helper); `test --select` and `build --full-refresh` were
+run for [measurements.md](measurements.md), the full refresh on the test fixture only.
 
 The warehouse comes from `LAKEHOUSE_WAREHOUSE` like everything else, so
 `env LAKEHOUSE_WAREHOUSE=<name> uv run python -m mini_lakehouse.dbt_runtime build` builds in
@@ -49,7 +52,7 @@ another warehouse.
 | `DBT_DISABLE_VERSION_CHECK` | `true` | No version check (spec section 3) |
 | `MINI_LAKEHOUSE_DBT_ENV` | `1` | The marker `catalogs.yml` requires (F2) |
 | `LAKEHOUSE_CATALOG_URI`, `LAKEHOUSE_WAREHOUSE` | from `Settings` | Read by `catalogs.yml`, which has no defaults for them |
-| `LAKEHOUSE_MEMORY_LIMIT`, `LAKEHOUSE_THREADS` | from `Settings` (3GB, 4) | Read by `profiles.yml` for DuckDB's own settings. Without them DuckDB in dbt took one thread per core and ran out of memory (R28; [measurements](measurements.md#why-the-dbt-build-ran-out-of-memory-and-the-fix)). |
+| `LAKEHOUSE_MEMORY_LIMIT`, `LAKEHOUSE_THREADS` | from `Settings` ([defaults](operations.md#settings)) | Read by `profiles.yml` for DuckDB's own settings. Without them DuckDB in dbt took one thread per core and ran out of memory (R28; [measurements](measurements.md#why-the-dbt-build-ran-out-of-memory-and-the-fix)). |
 
 ### What plain `dbt` does
 
@@ -66,7 +69,9 @@ updates or deletes rows in become unreadable to 2.0.1
 (spec [6.5](superpowers/specs/2026-11-30-mini-lakehouse-design.md#65-two-duckdb-versions-cannot-share-tables)),
 watermarks shift with the host's zone (R20), and nothing stops a second writer.
 
-Never install `dbt-core`, `dbt` or a dbt adapter package next to `dbt-oss`: they collide with it.
+Never install `dbt-core`, `dbt` or a dbt adapter package next to `dbt-oss`. dbt-oss installs the
+Python package `dbt` and the executable `.venv/bin/dbt` (read from its installed files); the
+plan's global constraints say these packages collide with it. Not tried.
 
 ### Under Dagster
 
@@ -86,12 +91,10 @@ Never install `dbt-core`, `dbt` or a dbt adapter package next to `dbt-oss`: they
 all parse the project when they load the code location (seen: `uv run dg list defs` rewrote
 `target/manifest.json`). `tests/conftest.py` parses at the start of every pytest session. Any
 other process that imports the definitions parses only if the manifest is missing; after editing
-dbt files, run `uv run python -m mini_lakehouse.dbt_runtime parse` before using one. (The comment
-in `dbt_project.py` says `dg launch` parses only without a manifest; the `dg` source says
-otherwise.)
+dbt files, run `uv run python -m mini_lakehouse.dbt_runtime parse` before using one.
 
-The dbt asset (`defs/dbt.py`) calls `check_driver()`, takes the writer lock once around the whole
-build, and runs `dbt build` through `DbtCliResource` inside `dbt_environment`. Dagster passes the
+The dbt asset (`defs/dbt.py`) runs `dbt build` through `DbtCliResource` inside `dbt_environment`
+([how, and under which lock](architecture.md#how-the-dbt-asset-runs-dbt)). Dagster passes the
 selected models to dbt. Each of its invocations gets a folder of its own under
 `dbt_project/target/` (`lakehouse_dbt_assets-<hash>/`), with the compiled SQL, `run_results.json`
 and a `dbt.log`.
@@ -122,7 +125,10 @@ To see the DuckDB that dbt really runs, with its settings:
 uv run python -m mini_lakehouse.dbt_runtime show --inline "select version() as duckdb_version, current_setting('threads') as threads, current_setting('memory_limit') as memory_limit, current_setting('TimeZone') as tz"
 ```
 
-It printed `v2.0.1`, `4`, `2.7 GiB` (3GB is 3 x 10^9 bytes) and `UTC`.
+Expect `v2.0.1`, `UTC`, and the threads and memory limit from `LAKEHOUSE_THREADS` and
+`LAKEHOUSE_MEMORY_LIMIT`. DuckDB shows the limit in binary units, and a limit of `3GB` is
+3 x 10^9 bytes: `tests/integration/test_dbt_runtime.py::test_dbt_uses_the_configured_threads_and_memory_limit`
+checks that `1GB` shows as `953.6 MiB`.
 
 ## Configuration files
 
@@ -297,7 +303,8 @@ The lowest and highest values found are in
 
 ## Writing or changing a model
 
-1. **Start from an existing model of the same kind.** The config block is always:
+1. **Start from an existing model of the same kind.** A mart's config block, as in
+   `dim_station.sql`:
 
    ```sql
    {{
@@ -310,8 +317,10 @@ The lowest and highest values found are in
    }}
    ```
 
-   A mart keeps the `delete_tombstones()` post-hook; a staging model has no tombstones and drops
-   it. No `table`, no `view`, no
+   The post-hooks differ by model: a mart has `delete_tombstones()`; a model partitioned after its
+   first build adds `alter table {{ this }} set partitioned by (year(obs_date))`
+   (`fct_daily_weather` has both, as a list; `stg_ghcn__observations` only the partitioning one);
+   the other staging models have none. No `table`, no `view`, no
    `CREATE OR REPLACE` on Iceberg: `table` is DROP, CREATE, INSERT, which is not atomic and loses
    the table's history; `view` fails here; `CREATE OR REPLACE` does not work on Iceberg tables
    (spec sections 6.4 and 6.6).
@@ -379,7 +388,7 @@ Behaviour that differs from what dbt's docs or habit suggest. "Run" means tried 
 | A BIGINT expression | Stored as a 32-bit INTEGER. `test_dbt_marts.py::test_dbt_stores_bigint_results_as_32_bit_integers` fails if a new version keeps BIGINT. | M3 (run) |
 | `dbt seed` | Rewrites the seed on every build, so an unchanged build writes snapshots. The element list is a RAW table instead. | R19 (run) |
 | A first build | One statement, one file, in partition spec 0 if the table is partitioned afterwards | R32 (run) |
-| `--full-refresh` | Builds `__dbt_tmp`, swaps by renaming, drops `__dbt_backup` | [measurements](measurements.md#dbt-build---full-refresh-on-the-test-fixture) (run) |
+| `--full-refresh` | Rebuilds into a new table and swaps it in ([`--full-refresh`](#--full-refresh)) | [measurements](measurements.md#dbt-build---full-refresh-on-the-test-fixture) (run) |
 | dbt v2 in Dagster | Dagster's docs call it a preview. Row counts are unavailable. | spec 6.7 (read) |
 
 ## Checking that a build writes nothing
@@ -416,11 +425,13 @@ then sum the data rows added after it. A tombstone counts: the merge writes it b
 deletes it. A compaction's rewrite counts too.
 
 ```sql
-select max(sequence_number) from iceberg_snapshots(lake.marts.fct_daily_weather);
+select max(sequence_number) from iceberg_snapshots(lake.marts.fct_daily_weather)
+```
 
+```sql
 select coalesce(sum(record_count), 0) as rows_written
 from iceberg_metadata(lake.marts.fct_daily_weather)
-where status = 'ADDED' and content = 'DATA' and manifest_sequence_number > <the sequence number>;
+where status = 'ADDED' and content = 'DATA' and manifest_sequence_number > <the sequence number>
 ```
 
 The integration tests assert the first for every model

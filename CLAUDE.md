@@ -15,8 +15,8 @@ engineering and to show it: a portfolio piece the owner must be able to explain 
 - **Dagster** runs both. Storage is SeaweedFS (S3 and STS) and the catalog is Lakekeeper (Iceberg
   REST, on Postgres), in Docker Compose. The pipeline runs on the host with `uv`.
 
-The owner's machine has two warehouses: `lakehouse`, the main one (2024 to the current year, every
-layer), and `lakehouse_full` (the full history, RAW only).
+The owner's machine has two warehouses: `lakehouse`, the main one (2024 to 2026 as loaded on
+2026-12-02, every layer), and `lakehouse_full` (the full history, RAW only).
 
 ## Hard rules
 
@@ -31,11 +31,8 @@ Breaking one of these breaks the project. The link after each gives the detail.
    `scripts/setup_driver.py` change together; otherwise `check_driver` raises `DriverMismatch` and
    every dbt run stops. Rows that dbt's own DuckDB 1.5.4 updates or deletes make a table unreadable
    to 2.0.1. [architecture.md](docs/architecture.md#one-duckdb-version)
-4. **The writer lock is not reentrant: never take it twice in one process.**
-   `lakehouse.writer_lock` (`flock` on `.lakehouse.lock`) is taken by `LakehouseResource.writer()`
-   (every RAW asset and the compaction op), the dbt asset in `defs/dbt.py` (once, around the whole
-   build), `run_dbt`, and `maintenance.main`. `sync_table` and `compact` do not take it; their
-   callers do. Never call `run_dbt` while holding it.
+4. **The writer lock (`lakehouse.writer_lock`) is not reentrant: never take it twice in one
+   process,** and never call `run_dbt` while holding it. Who takes it, and why there is one:
    [architecture.md](docs/architecture.md#one-writer-at-a-time)
 5. **Every dbt model is `incremental` with `merge` and a `unique_key`, and selects only the rows it
    must write.** No `table`, no `view`, no `CREATE OR REPLACE` on Iceberg. A second build with
@@ -47,15 +44,18 @@ Breaking one of these breaks the project. The link after each gives the detail.
    `raw/ghcn_daily`, the Python asset's key; renaming breaks the graph and
    `tests/unit/test_definitions.py`. [architecture.md](docs/architecture.md#assets-and-lineage)
 8. **Tests never read NOAA and never write to `lakehouse`.** They use the fixture
-   (`tests/support/ghcn_fixture.py`) and a throwaway warehouse `test_<8 hex>`; CI sets
-   `GHCN_SOURCE_ROOT=/nonexistent`. [development.md](docs/development.md#tests)
+   (`tests/support/ghcn_fixture.py`) and a throwaway warehouse `test_<8 hex>`; CI's integration
+   job sets `GHCN_SOURCE_ROOT=/nonexistent`. [development.md](docs/development.md#tests)
 9. **Never write to `lakehouse_full`**: it is the evidence for the full-history measurement.
    **Write to `lakehouse` only when the owner asks**: `docs/measurements.md` describes its state.
-   `make load`, `backfill`, `backfill-all`, `compact`, `full-refresh` and the dbt wrapper all use
-   `lakehouse` unless `LAKEHOUSE_WAREHOUSE` (or `WAREHOUSE=`) says otherwise. Reads are fine.
-10. **No storage keys in clients.** DuckDB attaches with `AUTHORIZATION_TYPE 'none'` and dbt with
-    `VENDED_CREDENTIALS`; only Lakekeeper's warehouse credential holds the key. Never put an S3
-    key in code, profiles, tests or examples. [architecture.md](docs/architecture.md#access-model)
+   `make load`, `compact`, `full-refresh`, `backfill`, `backfill-all` and the dbt wrapper all use
+   `lakehouse` unless `LAKEHOUSE_WAREHOUSE` says otherwise (`make backfill` and `backfill-all` also
+   take `WAREHOUSE=`). Reads are fine.
+10. **No storage keys in clients.** DuckDB, in Python and in dbt, attaches without authorization
+    and gets vended, per-table credentials from the catalog (`AUTHORIZATION_TYPE 'none'` in
+    `lakehouse.connect`; `authorization_type: NONE` and `VENDED_CREDENTIALS` in `catalogs.yml`).
+    Only Lakekeeper's warehouse credential holds the key. Never put an S3 key in code, profiles,
+    tests or examples. [architecture.md](docs/architecture.md#access-model)
 11. **Never regenerate or delete `.env`, and never remove the Compose volumes**
     (`docker compose down -v`). Lakekeeper's stored credential is encrypted with `.env`'s
     `LAKEKEEPER_PG_ENCRYPTION_KEY`; the volumes hold the catalog and every file.
@@ -77,18 +77,19 @@ make lint                  # ruff check + ruff format --check
 make test                  # unit tests, offline (pytest's addopts deselects integration)
 make test-integration      # needs `make up`; runs in a throwaway warehouse, never reads NOAA
 make dev                   # Dagster UI on http://127.0.0.1:3000 with .dagster_home
-make warehouse NAME=lakehouse_full   # a second warehouse (scripts/lakekeeper_setup.sh NAME)
+make warehouse NAME=<name>           # a second warehouse (scripts/lakekeeper_setup.sh NAME)
 
 # These write to a warehouse (hard rule 9):
 make load                  # NOAA 2024..current year + reference tables into RAW, then dbt build
-make backfill YEARS=1990...1999      # WAREHOUSE=name for a second warehouse
-make backfill-all WAREHOUSE=lakehouse_full   # every year NOAA publishes, one run per range;
-                           # refuses `lakehouse` without ARGS=--into-main; ARGS=--dry-run plans only
+make backfill YEARS=1990...1999      # WAREHOUSE=<name> for a second warehouse
+make backfill-all WAREHOUSE=<name>   # every year NOAA publishes, one run per range (what
+                           # lakehouse_full holds); refuses `lakehouse` without ARGS=--into-main;
+                           # ARGS=--dry-run plans only
 make full-refresh          # dbt build --full-refresh, under the writer lock
 make compact               # compaction where needed; ARGS=--all forces every maintained table
+uv run python -m mini_lakehouse.dbt_runtime build --select stg_ghcn__stations   # dbt, done right
 
 uv run pytest tests/integration/test_sync.py::test_unchanged_source_writes_nothing -m integration
-uv run python -m mini_lakehouse.dbt_runtime build --select stg_ghcn__stations   # dbt, done right
 uv run dg check defs       # the code location loads
 uv run dg list defs        # assets, checks, jobs, schedules, sensors, resources
 ```
@@ -113,8 +114,9 @@ targets use `.dagster_homes/<warehouse>` with a copy of the same `dagster.yaml`.
 | `.dagster_home/dagster.yaml` | Dagster's instance config: one run at a time |
 | `docs/` | The guides below, measurements, postponed work, the design spec and the plan |
 
-Git-ignored local state: `.env`, `.drivers/`, `.lakehouse.lock`, `.tmp/` (DuckDB spill),
-`.dagster_home/*` except `dagster.yaml`, `.dagster_homes/`, `dbt_project/target/` and `logs/`.
+Git-ignored local state: `.env`, `.drivers/`, `.lakehouse.lock`, `.tmp/` (DuckDB's spill folder,
+and other local working files: [operations.md](docs/operations.md#storage)), `.dagster_home/*`
+except `dagster.yaml`, `.dagster_homes/`, `dbt_project/target/` and `logs/`.
 
 ## Which doc to read
 

@@ -16,8 +16,12 @@ uv run dg check defs  # the code location loads
   0.29.31 requires Python below 3.14).
 - **`uv sync`** installs the pinned dependencies and the `dev` group: `dagster-dg-cli`,
   `dagster-webserver`, `pytest` and `ruff`. Their versions are fixed in `uv.lock`.
-- **The DuckDB library for dbt** (`.drivers/`) is needed even for the unit tests: they parse the
-  dbt project, and dbt always runs with the project's driver manifest.
+- **The DuckDB library for dbt** (`.drivers/`) is needed for everything that runs dbt against the
+  lakehouse: the integration tests, `make load` and the dbt wrapper. The unit tests do not need
+  it: they only parse the dbt project, and `dbt parse` loads no DuckDB driver. Checked on
+  2026-12-03: with `ADBC_DRIVER_PATH` at an empty folder and `HOME` at an empty folder (so no
+  driver cached by dbt either), `dbt parse` succeeded and downloaded nothing; `make test` passed
+  with `.drivers/` moved aside.
 - **DuckDB's `httpfs` extension** must be in DuckDB's extension cache for the unit tests to stay
   offline. `tests/unit/test_changes.py` installs it, so the first run on a fresh machine downloads
   it; CI installs it in a step of its own.
@@ -57,8 +61,8 @@ The current counts and times are in [measurements](measurements.md#the-test-suit
 
 - `tests/conftest.py` parses the dbt project (`prepare`) when the session starts, so no test runs
   against a stale `manifest.json`.
-- No test reads NOAA. CI sets `GHCN_SOURCE_ROOT=/nonexistent`, so a test that used the default
-  source would fail.
+- No test reads NOAA. CI's integration job sets `GHCN_SOURCE_ROOT=/nonexistent`, so a test that
+  used the default source would fail.
 - No test writes to the main warehouse. `test_services.py` reads its storage profile and runs
   `make up`, which finds it already there.
 - Warnings from inside `dagster`, `dagster_dbt` and `sqlglot` are expected.
@@ -130,8 +134,8 @@ The same checks by hand: [dbt.md](dbt.md#checking-that-a-build-writes-nothing).
 
 `.github/workflows/ci.yml` runs on every push, in two jobs:
 
-- **`unit`:** `uv sync`, `make lint`, `uv run python scripts/setup_driver.py`, install `httpfs`,
-  `make test`.
+- **`unit`:** `uv sync`, `make lint`, `uv run python scripts/setup_driver.py` (not needed by the
+  unit tests: see [Environment](#environment)), install `httpfs`, `make test`.
 - **`integration`:** a 20-minute timeout and `GHCN_SOURCE_ROOT=/nonexistent`; `make setup`,
   `make up`, `make test-integration`; `docker compose logs --tail 200` on failure; `make down`
   always.
@@ -176,8 +180,9 @@ the integration tests' warehouse, or in a practice warehouse as in
 6. **Tests:** a trimmed real file in `tests/fixtures/ghcn/` and in `REFERENCE_FILES`
    (`tests/support/ghcn_fixture.py`); a unit test of the SQL in `tests/unit/test_source.py`; the
    new key in `REFERENCE` in `tests/unit/test_definitions.py` (and the check count in
-   `test_every_raw_check_is_blocking`, now 10); `load_raw` in `tests/integration/conftest.py`; a
-   sync test for a first load and an unchanged reload.
+   `test_every_raw_check_is_blocking`, now 10); the new asset in `REFERENCE` in
+   `tests/integration/test_end_to_end.py`; `load_raw` in `tests/integration/conftest.py`; a sync
+   test for a first load and an unchanged reload.
 7. **Docs:** the RAW table in [architecture.md](architecture.md#raw) and the layer table in the
    README.
 
@@ -224,8 +229,9 @@ the integration tests' warehouse, or in a practice warehouse as in
    and `stg_ghcn__elements` and `dim_element` each write that one row.
 
 Removing a line marks the element deleted, and `dim_element` deletes it. With ten elements, one
-removal is 10% of the live rows, above the guard's 5%: that sync needs a higher
-`max_delete_share` (reasoning from `sync.py`).
+removal is 10% of the live rows, above the default guard share
+([Settings](operations.md#settings)): that sync needs a higher `max_delete_share` (reasoning from
+`sync.py`).
 
 The facts do not use a new element by themselves: `fct_daily_weather` counts only TMAX, TMIN, PRCP,
 SNOW and SNWD. Adding one there is a model change with a new column, which
@@ -255,11 +261,13 @@ SNOW and SNWD. Adding one there is a model change with a new column, which
 
 ### Upgrade a pinned version
 
-Pins: `duckdb==2.0.1`, `dbt-oss==2.0.11`, `dagster==1.13.31`, `dagster-dbt==0.29.31` in
-`pyproject.toml`; the images in `compose.yaml`. After changing a pin in `pyproject.toml`, `uv sync`
-updates `uv.lock`. Before using a flag, config key or function option the code does not already
-use, check `--help`, the docs or the installed source: several obvious ones do not exist on these
-versions.
+Pins: `duckdb==2.0.1`, `dbt-oss==2.0.11`, `dagster==1.13.31`, `dagster-dbt==0.29.31`. Images:
+`quay.io/lakekeeper/catalog:v0.15.1`, `chrislusf/seaweedfs:4.36`, `postgres:17`,
+`curlimages/curl:8.11.1`. The Python pins are in `pyproject.toml`, the images in `compose.yaml`;
+the same list is in [CLAUDE.md](../CLAUDE.md), and both must match. After changing a pin in
+`pyproject.toml`, `uv sync` updates `uv.lock`. Before using a flag, config key or function option
+the code does not already use, check `--help`, the docs or the installed source: several obvious
+ones do not exist on these versions.
 
 **DuckDB.** Python and dbt must run the same version (spec 6.5):
 
@@ -273,8 +281,8 @@ versions.
    ([postponed](postponed.md#smaller-items), the compaction check entry).
 3. Check what `iceberg_files`, `iceberg_snapshots`, `iceberg_metadata` and
    `iceberg_partition_specs` return; the code and the tests read their columns.
-4. Run both suites. `test_dbt_runtime.py::test_dbt_runs_the_same_duckdb_as_python` checks the
-   version dbt really runs.
+4. Run both suites. `tests/integration/test_dbt_runtime.py::test_dbt_runs_the_same_duckdb_as_python`
+   checks the version dbt really runs.
 
 **dbt-oss.**
 
@@ -283,7 +291,7 @@ versions.
   parse (F2), and writes-nothing for every model.
 - If dbt stops loading the system driver from `ADBC_DRIVER_PATH`, spec 6.5 gives the fallback:
   pin Python to the DuckDB version dbt ships, and re-check what that version lacks.
-- Never install `dbt-core`, `dbt` or an adapter next to it.
+- Never install `dbt-core`, `dbt` or an adapter next to it ([dbt.md](dbt.md#what-plain-dbt-does)).
 
 **Dagster and dagster-dbt.** Change the two pins together; the dev group's `dagster-dg-cli` and
 `dagster-webserver` are locked at the same Dagster version in `uv.lock`. dagster-dbt 0.29.31 is why

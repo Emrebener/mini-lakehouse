@@ -81,7 +81,7 @@ runs, and only once switched on in the UI:
 |---|---|
 | `make load` | The default years and the reference tables, then every dbt model ([First-time setup](#first-time-setup)) |
 | `make backfill YEARS=1990...1999` | `raw/ghcn_daily` over a range of years, in one run, year by year, one commit each. Add `WAREHOUSE=<name>` for another warehouse. |
-| `make backfill-all WAREHOUSE=lakehouse_full` | Every year NOAA publishes, one run per range of consecutive years |
+| `make backfill-all WAREHOUSE=<name>` | Every year NOAA publishes, one run per range of consecutive years (what `lakehouse_full` holds) |
 
 - **The range** is `<first>...<last>` (`dg launch --partition-range`). Every year must be a
   partition: 1750 to the current UTC year.
@@ -107,7 +107,7 @@ runs, and only once switched on in the UI:
 ## Second warehouses
 
 ```bash
-make warehouse NAME=lakehouse_full   # letters, digits, '_' and '-'; safe to run twice
+make warehouse NAME=<name>   # letters, digits, '_' and '-'; safe to run twice
 ```
 
 It runs `scripts/lakekeeper_setup.sh NAME` in Compose: the same storage profile as `lakehouse`,
@@ -136,7 +136,7 @@ make compact              # the tables that need it, and why
 make compact ARGS=--all   # every maintained table, every file
 ```
 
-`python -m mini_lakehouse.maintenance` takes the writer lock and checks the four maintained tables
+`python -m mini_lakehouse.maintenance` checks the four maintained tables
 (`raw.ghcn_daily`, `staging.stg_ghcn__observations`, `marts.fct_daily_weather`,
 `marts.fct_station_month`) in the warehouse `LAKEHOUSE_WAREHOUSE` names. It prints one line per
 table, in one of these forms:
@@ -149,7 +149,8 @@ lake.marts.fct_daily_weather: data files <n> -> <n>, delete files <n> -> <n>, <b
 
 ", every file into the default partition spec" appears when the whole table was rewritten. The
 reasons are the rules a partition crossed, such as `1 data file of an older partition spec` or
-`2 partitions with at least 10% of their rows deleted`; a forced run shows `(forced)` instead.
+`2 partitions with at least 10% of their rows deleted`. A forced run (`ARGS=--all`) on a table
+that crosses no rule shows `(forced)` instead.
 Real runs: [measurements](measurements.md#compaction-make-compact).
 
 - **When a table needs it,** and why the rule is per partition:
@@ -169,15 +170,13 @@ Real runs: [measurements](measurements.md#compaction-make-compact).
 make full-refresh
 ```
 
-It runs `uv run python -m mini_lakehouse.dbt_runtime build --full-refresh`: every model is rebuilt
-from scratch into a new table and swapped in. Use it after a large backfill. After adding a column
-to a model, rebuild only that model and its children:
+It runs `uv run python -m mini_lakehouse.dbt_runtime build --full-refresh`, which rebuilds every
+model from scratch. Use it after a large backfill. After adding a column to a model, rebuild only
+that model and its children:
 `uv run python -m mini_lakehouse.dbt_runtime build --full-refresh --select <model>+`.
 
-Each rebuilt model's snapshot history starts again, its old files stay in the store, and a
-partitioned model's new file is in partition spec 0, so the next `make compact` rewrites it
-([dbt.md](dbt.md#--full-refresh)). Its output appears only when dbt exits. It has run only on the
-test fixture.
+What a full refresh does to each table, and what it costs in storage and compaction:
+[dbt.md](dbt.md#--full-refresh). Its output appears only when dbt exits.
 
 ## Settings
 
@@ -222,8 +221,8 @@ con.sql("select table_schema, table_name from information_schema.tables where ta
 `con.sql(...)` prints as a table in the session. Use `con.sql(...).fetchall()` for values: after a
 `con.execute(...).fetchone()`, the next `con.sql` fails with "connection has an unfinished result".
 
-Every query below was run read-only against the main warehouse on 2026-12-03. Pass each to
-`con.sql("...")`.
+Every query below was run read-only against the main warehouse on 2026-12-03. Pass each block to
+`con.sql("...")`: one statement per call.
 
 **Snapshots of a table** (`timestamp_ms` is UTC; `summary` has the counts of each commit):
 
@@ -262,43 +261,55 @@ group by content order by content
 select spec_id, partition, content, count(*) as files, sum(record_count) as records,
     sum(file_size_in_bytes) as bytes
 from iceberg_files(lake.marts.fct_daily_weather)
-group by all order by all;
+group by all order by all
+```
 
-select * from iceberg_partition_specs(lake.marts.fct_daily_weather);
+```sql
+select * from iceberg_partition_specs(lake.marts.fct_daily_weather)
 ```
 
 **A table as it was** (time travel), by snapshot ID or by time:
 
 ```sql
-select count(*) from lake.raw.ghcn_daily at (version => <snapshot_id>);
-
-select count(*) from lake.raw.ghcn_daily
-at (timestamp => timestamptz '2026-12-02 05:23:00+00');
+select count(*) from lake.raw.ghcn_daily at (version => <snapshot_id>)
 ```
 
-**Rows per layer, and live rows in RAW:**
+```sql
+select count(*) from lake.raw.ghcn_daily
+at (timestamp => timestamptz '2026-12-02 05:23:00+00')
+```
+
+**Rows per layer:**
 
 ```sql
 select 'raw.ghcn_daily' as table_name, count(*) as rows from lake.raw.ghcn_daily
 union all select 'staging.stg_ghcn__observations', count(*) from lake.staging.stg_ghcn__observations
 union all select 'marts.fct_daily_weather', count(*) from lake.marts.fct_daily_weather
-union all select 'marts.fct_station_month', count(*) from lake.marts.fct_station_month;
+union all select 'marts.fct_station_month', count(*) from lake.marts.fct_station_month
+```
 
+**Live rows in RAW, by year:**
+
+```sql
 select year(obs_date) as year, count(*) as rows,
     count(*) filter (where _deleted_at is null) as live
 from lake.raw.ghcn_daily
-group by 1 order by 1;
+group by 1 order by 1
 ```
 
-**What the last syncs changed, and the dbt watermarks:**
+**What the last syncs changed:**
 
 ```sql
 select _updated_at, count(*) as rows
 from lake.raw.ghcn_daily
-group by 1 order by 1 desc limit 5;
+group by 1 order by 1 desc limit 5
+```
 
+**The dbt watermarks:**
+
+```sql
 select (select max(_updated_at) from lake.staging.stg_ghcn__observations) as staging_watermark,
-    (select max(_updated_at) from lake.marts.fct_daily_weather) as daily_watermark;
+    (select max(_updated_at) from lake.marts.fct_daily_weather) as daily_watermark
 ```
 
 **One station's recent months** (`USW00094728` is New York's Central Park):
@@ -330,11 +341,11 @@ echo "fs.ls /buckets/lakehouse" | docker compose exec -T seaweedfs weed shell   
 |---|---|---|
 | ``DriverMismatch: ... Run `make setup`.`` before any dbt run | The DuckDB library for dbt is missing, broken, or not the version of the `duckdb` package | `make setup`. If you changed the `duckdb` pin, change `scripts/setup_driver.py` with it ([development.md](development.md#upgrade-a-pinned-version)). The messages: [dbt.md](dbt.md#the-driver). |
 | ``LakehouseUnavailable: Cannot attach warehouse '<name>' at <uri>. Are the services running? Try `make up`. (...)`` | Nothing answers at the catalog URI | `docker compose ps`, then `make up`. Any other attach error, such as an unknown warehouse name, comes as a plain DuckDB error without this hint: check `LAKEHOUSE_WAREHOUSE` and the warehouse list. |
-| `<label>: <n> of <m> live rows would be deleted (guard: 5%). Nothing was written.` (`DeleteGuardError`, not retried) | The source lost more than the guard's share of a scope's live rows: a truncated download, or a real mass withdrawal | Check the run's `source_files` and `source_bytes` against earlier runs. If the removal is real, sync that scope once with a higher share: the `lakehouse` resource's `max_delete_share` in the run config, or `LAKEHOUSE_MAX_DELETE_SHARE` ([EXERCISES.md](../EXERCISES.md) exercise 2 shows both). |
+| `<label>: <n> of <m> live rows would be deleted (guard: <share>). Nothing was written.` (`DeleteGuardError`, not retried) | The source lost more than the guard's share of a scope's live rows: a truncated download, or a real mass withdrawal | The failed run records no metadata. Measure the source as it is now and compare it with the `source_files` and `source_bytes` of earlier runs of that asset: in the session of [Looking inside the lakehouse](#looking-inside-the-lakehouse), `from mini_lakehouse.source import GhcnSource`, then `con.sql(GhcnSource("s3://noaa-ghcn-pds").year_files_sql(<year>))`, or `.reference_files_sql("ghcnd-stations.txt")` for a reference file. If the removal is real, sync that scope once with a higher share: the `lakehouse` resource's `max_delete_share` in the run config, or `LAKEHOUSE_MAX_DELETE_SHARE` ([EXERCISES.md](../EXERCISES.md) exercise 2 shows both). |
 | `SourceError`: `year <y>: no source files: ...`, `the source is empty`, `... have a null key`, `duplicate keys in the source ...`, `... fall outside the scope ...`, `cannot read the source: ...`, `key column(s) missing from the source: ...` (not retried) | The source breaks a rule the sync checks before writing; or `GHCN_SOURCE_ROOT` points at the wrong place; or a past year has no files | Nothing was written. For missing years use `make backfill-all`. For a broken file at NOAA, the next republish may fix it: run again then. |
-| `TimeoutError: Another writer holds <path>/.lakehouse.lock; gave up after 600s.` | Another writer held the lock for 10 minutes: a Dagster run, `make load`, `make backfill`, `make compact`, `make full-refresh` or a dbt wrapper call | `fuser -v .lakehouse.lock` lists the processes that have the file open: the writer and any waiting. Let it finish. Do not delete the lock file while a writer runs: a new file would let a second writer in (reasoning from how `flock` works). In a RAW asset, the retry policy retries this error up to three times ([postponed](postponed.md#smaller-items), M5). |
+| `TimeoutError: Another writer holds <path>/.lakehouse.lock; gave up after 600s.` | Another writer held the lock for 10 minutes ([who takes it](architecture.md#one-writer-at-a-time)) | `fuser -v .lakehouse.lock` lists the processes that have the file open: the writer and any waiting. Let it finish. Do not delete the lock file while a writer runs: a new file would let a second writer in (reasoning from how `flock` works). In a RAW asset, the retry policy retries this error up to three times ([postponed](postponed.md#smaller-items), M5). |
 | ``Run dbt as `uv run python -m mini_lakehouse.dbt_runtime <dbt args>`, not plain dbt: ...`` | `dbt` was run directly | Use the wrapper ([dbt.md](dbt.md#how-dbt-is-run)). |
-| The `unique` test on `fct_daily_weather.daily_weather_id` runs out of memory; `fct_station_month` and its tests are skipped | DuckDB has too little memory for the test, or more threads than it can afford | Keep `LAKEHOUSE_THREADS` at 4 and `LAKEHOUSE_MEMORY_LIMIT` at 3GB or more, free memory on the host, and build again ([measurements](measurements.md#why-the-dbt-build-ran-out-of-memory-and-the-fix)). |
+| The `unique` test on `fct_daily_weather.daily_weather_id` runs out of memory; `fct_station_month` and its tests are skipped | DuckDB has too little memory for the test, or more threads than it can afford | Keep `LAKEHOUSE_THREADS` at its default and `LAKEHOUSE_MEMORY_LIMIT` at its default or higher ([Settings](#settings)), free memory on the host, and build again ([measurements](measurements.md#why-the-dbt-build-ran-out-of-memory-and-the-fix)). |
 | A run fails with "blocking asset check failed"; `make load` stops before dbt; the sensor holds back the models that read that table | `live_rows_match_source` or `no_duplicate_live_keys` failed after the sync committed | The rows are written. Read the check's `detail` metadata in the UI: per year, live and source rows, or duplicated keys. Find duplicates with the query below this table. dbt waits until a later run of that asset passes its checks. |
 | Reading or writing table files fails with `IO Error: Could not resolve hostname error for HTTP HEAD to 'http://seaweedfs.localhost:8333/...'` (attaching still works: it only talks to port 8181) | The host does not resolve `*.localhost` to loopback | `getent hosts seaweedfs.localhost`; add `127.0.0.1 seaweedfs.localhost` to `/etc/hosts`. The message form was checked with another name that does not resolve. |
 | `year <y>: NOAA has no files for it yet; skipped.` (a warning; the run succeeds) | The current UTC year has no files at NOAA yet | Nothing: the next run after NOAA publishes picks it up. |
@@ -368,10 +379,15 @@ frees nothing ([postponed](postponed.md#snapshot-expiry-and-orphan-file-cleanup)
 
 | Path | What it is | Effect of deleting it |
 |---|---|---|
-| `.tmp/` | DuckDB's spill folder | None, while no pipeline process runs |
 | `dbt_project/target/`, `dbt_project/logs/` | dbt's compiled project and logs | The next `dg` command, test session or `dbt_runtime parse` writes the manifest again |
 | `.drivers/` | The DuckDB library and its manifest | dbt runs stop with `DriverMismatch` until `make setup` downloads it again |
 | `.dagster_home/` except `dagster.yaml`, and `.dagster_homes/` | Dagster's instances: run history, partition status, and which schedules and sensors are switched on | All of that is gone; the data in the lakehouse is not |
+
+**`.tmp/` only in part.** It is DuckDB's spill folder (`lakehouse.connect`), and DuckDB's spill
+files there are safe to delete while no pipeline process runs. It also holds local working files
+that are not: [EXERCISES.md](../EXERCISES.md)'s practice source and Dagster instance
+(`.tmp/fixture`, `.tmp/dagster_practice`), the full-history run's Dagster instance
+(`.tmp/dagster_home_full`), and logs.
 
 **Not safe to delete:**
 

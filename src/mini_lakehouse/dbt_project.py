@@ -53,7 +53,8 @@ def prepare(settings: Settings) -> None:
     invocation.wait()
 
 
-# Under `dg dev`, parse on every reload so dbt edits show up in the UI. Elsewhere (`dg check
-# defs`, `dg launch`), parse only if there is no manifest yet.
+# Every `dg` command (dev, launch, check, list) sets DAGSTER_IS_DEV_CLI, so it parses whenever it
+# loads the code location and dbt edits show up. Any other process parses only if there is no
+# manifest yet.
 if DBT_PROJECT.preparer.using_dagster_dev() or not DBT_PROJECT.manifest_path.exists():
     prepare(Settings.from_env())

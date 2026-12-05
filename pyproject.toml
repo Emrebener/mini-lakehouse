@@ -34,6 +34,8 @@ registry_modules = [
 ]
 
 [tool.pytest.ini_options]
+# spark/tests/ runs inside the Spark image (make test-spark), not on the host.
+testpaths = ["tests"]
 markers = ["integration: needs the Compose services"]
 addopts = "-m 'not integration'"
 

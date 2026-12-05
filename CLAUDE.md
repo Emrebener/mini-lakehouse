@@ -66,6 +66,9 @@ Breaking one of these breaks the project. The link after each gives the detail.
     code does not already use in `--help`, the docs or the installed source
     (`.venv/lib/python3.13/site-packages/`). Several obvious ones do not exist on these versions
     (spec section 6.6, `docs/postponed.md`).
+14. **Spark runs only through `mini_lakehouse.spark_runtime`;** a job started any other way stops
+    before it opens a session. **The Spark tag, the Iceberg version and the two jar checksums in
+    `spark/Dockerfile` change together.** [development.md](docs/development.md#the-spark-image)
 
 ## Commands
 
@@ -76,6 +79,8 @@ make down                  # stops the services; the volumes stay
 make lint                  # ruff check + ruff format --check
 make test                  # unit tests, offline (pytest's addopts deselects integration)
 make test-integration      # needs `make up`; runs in a throwaway warehouse, never reads NOAA
+make spark-image           # the Spark image (spark/Dockerfile); `make setup` does not build it
+make test-spark            # spark/tests/ inside the image, on its Python 3.10; no services
 make dev                   # Dagster UI on http://127.0.0.1:3000 with .dagster_home
 make warehouse NAME=<name>           # a second warehouse (scripts/lakekeeper_setup.sh NAME)
 
@@ -102,14 +107,15 @@ targets use `.dagster_homes/<warehouse>` with a copy of the same `dagster.yaml`.
 
 | Path | What it holds |
 |---|---|
-| `src/mini_lakehouse/` | The package: sync, Dagster definitions (`defs/`), dbt runner, compaction, backfill ([module map](docs/development.md#code-layout)) |
+| `src/mini_lakehouse/` | The package: sync, Dagster definitions (`defs/`), dbt runner, Spark runner, compaction, backfill ([module map](docs/development.md#code-layout)) |
+| `spark/` | The Spark image (`Dockerfile`), the job scripts (`jobs/`, Python 3.10) and their in-image tests (`tests/`) |
 | `dbt_project/` | The dbt project: `models/staging/`, `models/marts/`, `macros/`, `tests/generic/`, `dbt_project.yml`, `profiles.yml`, `catalogs.yml` |
 | `tests/unit/`, `tests/integration/` | Offline tests; tests against the services (`conftest.py` has the warehouse fixtures and helpers) |
 | `tests/support/ghcn_fixture.py`, `tests/fixtures/ghcn/` | The NOAA-layout fixture (`BASE`, `CHANGED_2025`) and trimmed real reference files |
 | `scripts/` | `setup_env.sh` (`.env`), `setup_driver.py` (libduckdb and its manifest), `lakekeeper_setup.sh` (bootstrap, warehouses) |
 | `reference/ghcn_elements.csv` | The element list, synced into `raw.ghcn_elements` |
 | `compose.yaml` | The services; SeaweedFS's IAM file is rendered from `.env` |
-| `Makefile`, `pyproject.toml`, `uv.lock` | Commands; pins, pytest markers and `addopts`, ruff, `dg` settings |
+| `Makefile`, `pyproject.toml`, `uv.lock` | Commands; pins, pytest markers, `addopts` and `testpaths`, ruff, `dg` settings |
 | `.github/workflows/ci.yml` | CI: a unit job and an integration job, on every push |
 | `.dagster_home/dagster.yaml` | Dagster's instance config: one run at a time |
 | `docs/` | The guides below, measurements, postponed work, the design spec and the plan |
@@ -169,10 +175,14 @@ The design spec and the plan record the first version; change only their links.
 
 ### Version constraints
 
-- Python `>=3.13,<3.14`: dagster-dbt 0.29.31 requires Python below 3.14.
+- Python `>=3.13,<3.14`: dagster-dbt 0.29.31 requires Python below 3.14. The Spark jobs and
+  their tests run on the Spark image's Python 3.10: nothing newer in `spark/`.
 - Pins: `duckdb==2.0.1`, `dbt-oss==2.0.11`, `dagster==1.13.31`, `dagster-dbt==0.29.31`. Images:
   `quay.io/lakekeeper/catalog:v0.15.1`, `chrislusf/seaweedfs:4.36`, `postgres:17`,
   `curlimages/curl:8.11.1`. How to upgrade each:
   [development.md](docs/development.md#upgrade-a-pinned-version).
+- Spark, in `spark/Dockerfile`: the image `apache/spark:4.1.4-scala2.13-java21-python3-ubuntu`,
+  Iceberg 1.12.0 (`iceberg-spark-runtime-4.1_2.13` and `iceberg-aws-bundle`, each with its
+  SHA-256), `pytest==9.2.0` (hard rule 14).
 - Linux x86-64 only: the driver manifest names `linux_amd64`, and `seaweedfs.localhost` must
   resolve to loopback on the host.

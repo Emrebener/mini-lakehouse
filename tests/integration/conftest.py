@@ -12,6 +12,7 @@ from mini_lakehouse.dbt_runtime import run_dbt
 from mini_lakehouse.lakehouse import CATALOG, connect
 from mini_lakehouse.settings import REPO_ROOT, Settings
 from mini_lakehouse.source import elements_sql
+from mini_lakehouse.spark_runtime import run_spark
 from mini_lakehouse.sync import sync_table
 from mini_lakehouse.tables import (
     GHCN_COUNTRIES,
@@ -140,6 +141,26 @@ def src(tmp_path):
 def connect_fresh(test_settings):
     """A zero-argument callable that opens a new connection to the test warehouse."""
     return lambda: connect(test_settings)
+
+
+@pytest.fixture
+def spark_job(test_settings):
+    """A callable that runs a job of spark/jobs/ through the runner and returns its result.
+
+    By default the job sees one catalog, `lake`, on the test warehouse.
+    """
+
+    def run(script, *args, writes=False, catalogs=None, read_only=()):
+        return run_spark(
+            script,
+            args,
+            test_settings,
+            catalogs=catalogs or {"lake": test_settings.warehouse},
+            writes=writes,
+            read_only=read_only,
+        )
+
+    return run
 
 
 def sync_year(con, src, year, **kw):

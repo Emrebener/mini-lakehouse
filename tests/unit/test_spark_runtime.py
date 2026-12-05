@@ -164,15 +164,21 @@ def test_without_a_docker_command_the_runner_names_make_spark_image(S, monkeypat
         run_spark("ping.py", [], S, catalogs={"lake": "w1"}, writes=False)
 
 
-def test_a_failed_job_carries_the_last_40_lines_of_its_stderr(S, fake_run):
+def test_a_failed_job_carries_the_last_40_lines_of_each_stream(S, fake_run):
     # Later tests match on the job's own error text, so it must be in the exception's message.
+    # spark-submit prints the Python job's output, its errors included, on stdout; Spark's log
+    # goes to stderr.
     fake_run.returncode = 1
-    fake_run.stderr = "".join(f"line {n}\n" for n in range(50))
-    with pytest.raises(SparkJobFailed, match="line 49") as err:
+    fake_run.stderr = "".join(f"log {n}\n" for n in range(50))
+    fake_run.stdout = "".join(f"job {n}\n" for n in range(50))
+    with pytest.raises(SparkJobFailed, match="job 49") as err:
         run_spark("ping.py", [], S, catalogs={"lake": "w1"}, writes=False)
     assert err.value.returncode == 1
-    assert err.value.stderr_tail.splitlines() == [f"line {n}" for n in range(10, 50)]
-    assert "line 9\n" not in str(err.value)
+    assert err.value.output_tail.splitlines() == [
+        *(f"log {n}" for n in range(10, 50)),
+        *(f"job {n}" for n in range(10, 50)),
+    ]
+    assert "log 9\n" not in str(err.value) and "job 9\n" not in str(err.value)
 
 
 def test_a_job_that_prints_no_result_fails_with_its_stderr(S, fake_run):

@@ -807,4 +807,27 @@ known to work, but nothing is built on top of the spike.
 
 ## 19. Changes during the build
 
-Empty until the build starts.
+One entry per open point of section 14 that a task settled, and per change to this design: what
+was found, how, and the task of the plan.
+
+- **Two REST catalogs in one session** (Task 2): run. One job read a table through the catalog
+  `lake` and another through `source`, in one session; both catalogs were on the test warehouse,
+  `source` with the read-only settings (`test_two_catalogs_in_one_session`). A job that writes
+  through one catalog and reads through the other is first run by the batch job (Task 9).
+- **pytest in the image** (Task 2): run. `pip install pytest==9.2.0` works as root in the
+  Dockerfile; 9.2.0 is the version in `uv.lock` and supports the image's Python 3.10. `ENV
+  PYTHONPATH` makes Spark's own PySpark importable for plain `python3`, and `make test-spark`
+  passes `-p no:cacheprovider` because `spark/` is mounted read-only. The host's pytest got
+  `testpaths = ["tests"]`: without it, `make test` collected `spark/tests/` and failed on
+  `import pyspark`.
+- **The Compose keys and the flags of `docker compose run`** (Task 2): run, so no `docker run`
+  fallback. Compose 5.7.0 accepts `profiles`, `mem_limit` and `memswap_limit`:
+  `docker compose --profile spark config` resolves both limits from `LAKEHOUSE_SPARK_MEMORY`, and
+  in the container `memory.max` is 3 GiB and `memory.swap.max` is 0. `docker compose config
+  --services` lists no `spark` without the profile. `run --rm -T -e` works as the runner passes it.
+- **A failed job's output** (Task 2): spark-submit prints everything the Python job writes, its
+  traceback and exit message included, on its own stdout; Spark's log and Docker's messages go to
+  stderr. Seen in the first run of a missing script: Python's "can't open file" was on stdout.
+  `SparkJobFailed` now ends with the last 40 lines of stderr and then of stdout, as
+  `output_tail` (it was `stderr_tail`, stderr only), so a caller can match the job's own error
+  text (`test_a_failed_job_s_own_message_reaches_the_exception`).

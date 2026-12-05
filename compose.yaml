@@ -103,6 +103,21 @@ services:
       seaweedfs:
         condition: service_healthy
 
+  # Spark, one container per job: mini_lakehouse.spark_runtime runs each job with
+  # `docker compose --profile spark run --rm`, and `make test-spark` runs the in-image tests the
+  # same way. The profile keeps `make up` and a plain `docker compose up` from starting it. On the
+  # default network it reaches the catalog as `lakekeeper` and the store as `seaweedfs.localhost`.
+  # It gets no variable from .env: the catalog vends each table's credentials. Memory plus swap
+  # equals the memory limit, so the container cannot swap.
+  spark:
+    image: mini-lakehouse-spark
+    build: ./spark
+    profiles: ["spark"]
+    mem_limit: ${LAKEHOUSE_SPARK_MEMORY:-3g}
+    memswap_limit: ${LAKEHOUSE_SPARK_MEMORY:-3g}
+    volumes:
+      - ./spark:/opt/mini-lakehouse/spark:ro
+
 # The IAM file holds the key pair and the STS signing key, so it is rendered from .env here
 # rather than committed. Compose stores it as a config, not as a file in the repository.
 configs:

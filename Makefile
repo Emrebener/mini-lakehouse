@@ -1,4 +1,4 @@
-.PHONY: setup up down warehouse lint test test-integration dev load backfill backfill-all full-refresh compact
+.PHONY: setup up down warehouse lint test test-integration dev load backfill backfill-all full-refresh compact spark-image test-spark
 
 CURRENT_YEAR := $(shell date -u +%Y)
 
@@ -45,6 +45,16 @@ test:
 
 test-integration:
 	uv run pytest -m integration
+
+# The Spark image (spark/Dockerfile). `make setup` does not build it: the DuckDB pipeline works
+# without it.
+spark-image:
+	docker compose --profile spark build spark
+
+# The tests of spark/tests/, inside the image with its Python 3.10; no service is needed. The
+# folder is mounted read-only, so pytest writes no cache.
+test-spark:
+	docker compose --profile spark run --rm -T spark python3 -m pytest -p no:cacheprovider /opt/mini-lakehouse/spark/tests
 
 # The Dagster UI, with the run queue from .dagster_home/dagster.yaml. The schedules and the
 # automation sensor run only while this is up, and only once switched on in the UI.

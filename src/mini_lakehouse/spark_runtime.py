@@ -26,8 +26,8 @@ JOBS_DIR = "/opt/mini-lakehouse/spark/jobs"
 RESULT_PREFIX = "RESULT "
 SPARK_IMAGE = "mini-lakehouse-spark"
 SPARK_SUBMIT = "/opt/spark/bin/spark-submit"
-# How much of a failed job's stderr its exception carries.
-STDERR_TAIL_LINES = 40
+# How many of the last lines of each output stream a failed job's exception carries.
+TAIL_LINES = 40
 
 
 class ReadOnlyWarehouse(RuntimeError):
@@ -41,14 +41,24 @@ class SparkUnavailable(RuntimeError):
 class SparkJobFailed(RuntimeError):
     """The job exited non-zero or printed no result.
 
-    The message ends with the last lines of the job's stderr, so a caller can match the job's
-    own error text.
+    The message ends with the last lines of the job's output (output_tail), so a caller can
+    match the job's own error text.
     """
 
-    def __init__(self, message: str, returncode: int = 0, stderr_tail: str = "") -> None:
-        super().__init__(f"{message}\n{stderr_tail}" if stderr_tail else message)
+    def __init__(self, message: str, returncode: int = 0, output_tail: str = "") -> None:
+        super().__init__(f"{message}\n{output_tail}" if output_tail else message)
         self.returncode = returncode
-        self.stderr_tail = stderr_tail
+        self.output_tail = output_tail
+
+
+def output_tail(stdout: str, stderr: str) -> str:
+    """The last lines of stderr, then the last lines of stdout, for a failed job's exception.
+
+    spark-submit prints everything the Python job writes, its traceback and exit message
+    included, on its own stdout. Spark's log and Docker's messages go to stderr. So the job's
+    own lines come last.
+    """
+    return "\n".join([*stderr.splitlines()[-TAIL_LINES:], *stdout.splitlines()[-TAIL_LINES:]])
 
 
 def catalog_conf(name: str, warehouse: str, *, read_only: bool = False) -> dict[str, str]:
@@ -169,7 +179,7 @@ def run_spark(
             text=True,
             check=False,
         )
-    tail = "\n".join(completed.stderr.splitlines()[-STDERR_TAIL_LINES:])
+    tail = output_tail(completed.stdout, completed.stderr)
     if completed.returncode == 137:
         raise SparkJobFailed(
             f"{script} was killed at the container's memory limit of {settings.spark_memory} "

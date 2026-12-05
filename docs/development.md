@@ -9,6 +9,7 @@ for dbt models are in [dbt.md](dbt.md#writing-or-changing-a-model).
 ```bash
 make setup            # .env, uv sync, the DuckDB library for dbt
 make up               # the services, for the integration tests
+make spark-image      # the Spark image, for the Spark jobs and their tests
 uv run dg check defs  # the code location loads
 ```
 
@@ -26,6 +27,38 @@ uv run dg check defs  # the code location loads
   offline. `tests/unit/test_changes.py` installs it, so the first run on a fresh machine downloads
   it; CI installs it in a step of its own.
 
+### The Spark image
+
+`make spark-image` builds `mini-lakehouse-spark` from `spark/Dockerfile`. `make setup` does not
+build it: the DuckDB pipeline works without it. The Dockerfile:
+
+- starts from `apache/spark:4.1.4-scala2.13-java21-python3-ubuntu` (Java 21, Python 3.10);
+- downloads Iceberg 1.12.0's `iceberg-spark-runtime-4.1_2.13` and `iceberg-aws-bundle` from Maven
+  Central into `/opt/spark/jars/`, and stops unless each jar matches the SHA-256 written next to
+  it (the value of Maven Central's `.sha256` file). No job downloads anything;
+- installs `pytest==9.2.0`, the version in `uv.lock`, for the in-image tests;
+- sets `PYTHONPATH` to Spark's own PySpark, so plain `python3` can import it;
+- runs as the user `spark` (uid 185), not as root.
+
+The Spark tag, the Iceberg version and the two checksums change together (hard rule 14). The
+runtime's name carries the Spark and Scala versions it is built for (`4.1_2.13`), and a new
+version is a new jar with a new checksum.
+
+The Compose service `spark` runs the image:
+
+- It is behind the profile `spark`, so `make up` and a plain `docker compose up` never start it.
+  `mini_lakehouse.spark_runtime` starts one container per job with
+  `docker compose --profile spark run --rm`.
+- Its memory limit is `LAKEHOUSE_SPARK_MEMORY` (default `3g`), and it gets no swap beyond that.
+- It mounts `spark/` read-only at `/opt/mini-lakehouse/spark`, and nothing else.
+- It gets no variable from `.env` and publishes no port.
+
+A job runs only through the runner: `spark/jobs/session.py` stops a job that was started
+without `LAKEHOUSE_SPARK_RUNTIME`, which only the runner sets. A job prints its result last, as
+`RESULT ` and one line of JSON. spark-submit prints everything the Python job writes, its
+traceback and exit message included, on its own stdout; Spark's log goes to stderr. So a failed
+job's `SparkJobFailed` ends with the last 40 lines of each, the job's own last.
+
 ## Code layout
 
 | Module (`src/mini_lakehouse/`) | What it holds |
@@ -39,6 +72,7 @@ uv run dg check defs  # the code location loads
 | `maintenance.py` | Compaction; `python -m mini_lakehouse.maintenance` (`make compact`) |
 | `backfill.py` | `python -m mini_lakehouse.backfill` (`make backfill-all`) |
 | `dbt_runtime.py` | `check_driver`, `dbt_env`, `run_dbt`; `python -m mini_lakehouse.dbt_runtime` |
+| `spark_runtime.py` | `run_spark`, `spark_command`, `SparkJobFailed`: runs a job of `spark/jobs/` in the Compose service ([The Spark image](#the-spark-image)) |
 | `dbt_project.py` | `DBT_PROJECT`, `dbt_resource`, `dbt_environment`, `prepare` |
 | `definitions.py` | The Dagster code location: loads `defs/` |
 | `defs/` | `ingestion.py`, `dbt.py`, `automation.py`, `maintenance.py`, `resources.py` ([architecture.md](architecture.md#dagster)) |
@@ -48,7 +82,8 @@ uv run dg check defs  # the code location loads
 | Suite | Command | Needs | Marker |
 |---|---|---|---|
 | Unit (`tests/unit/`) | `make test` (`uv run pytest`) | No services, no network | none; `addopts = "-m 'not integration'"` in `pyproject.toml` deselects the others |
-| Integration (`tests/integration/`) | `make test-integration` (`uv run pytest -m integration`) | `make up` | `pytestmark = pytest.mark.integration` in every module |
+| Integration (`tests/integration/`) | `make test-integration` (`uv run pytest -m integration`) | `make up`; `make spark-image` for the Spark tests | `pytestmark = pytest.mark.integration` in every module |
+| In-image (`spark/tests/`) | `make test-spark` | `make spark-image`; no services | none; `testpaths = ["tests"]` in `pyproject.toml` keeps the host's pytest out of `spark/` |
 
 One test, or one module:
 
@@ -67,6 +102,20 @@ The current counts and times are in [measurements](measurements.md#the-test-suit
   `make up`, which finds it already there.
 - Warnings from inside `dagster`, `dagster_dbt` and `sqlglot` are expected.
 - **Test first.** Write the test, watch it fail, then write the code.
+
+### The in-image tests
+
+`make test-spark` runs `python3 -m pytest -p no:cacheprovider /opt/mini-lakehouse/spark/tests`
+in a container of the service `spark`, so on the image's Python 3.10 and pytest 9.2.0. `spark/` is
+mounted read-only, so pytest keeps no cache. These tests cover the job scripts' pure functions on
+a few rows built in the test, with no catalog and no service.
+
+- `spark/tests/conftest.py` puts `/opt/mini-lakehouse/spark/jobs` on `sys.path`, so a test
+  imports a job module by name (`import session`), as the jobs import each other.
+- The session-scoped fixture `spark` is a local session: `local[1]`, one shuffle partition, UTC,
+  no UI, no catalog.
+- Write the jobs and these tests for Python 3.10: no `datetime.UTC`, `tomllib` or `except*`,
+  which came in 3.11.
 
 ### The fixture
 
@@ -103,6 +152,10 @@ only TAVG, so no row), 4 in `fct_station_month` and 5 in `dim_station`.
   `load_raw(con, src)` (2024, 2025 and the four reference tables), `build(test_settings, *select)`
   (runs `dbt build --select ...` through `run_dbt` and asserts it succeeded), `management(path,
   method, body)` for Lakekeeper's management API, `warehouse_id(name)` and `reset_lake(con)`.
+- The fixture `spark_job` runs a job through `run_spark` against the test warehouse and returns
+  its result: `spark_job("ping.py", "lake.raw.ghcn_daily")`. It takes `writes`, `catalogs`
+  (default `{"lake": <the test warehouse>}`) and `read_only`. Each call starts a container and
+  a Spark session.
 
 ### How the tests assert "writes nothing"
 
@@ -264,10 +317,12 @@ SNOW and SNWD. Adding one there is a model change with a new column, which
 Pins: `duckdb==2.0.1`, `dbt-oss==2.0.11`, `dagster==1.13.31`, `dagster-dbt==0.29.31`. Images:
 `quay.io/lakekeeper/catalog:v0.15.1`, `chrislusf/seaweedfs:4.36`, `postgres:17`,
 `curlimages/curl:8.11.1`. The Python pins are in `pyproject.toml`, the images in `compose.yaml`;
-the same list is in [CLAUDE.md](../CLAUDE.md), and both must match. After changing a pin in
-`pyproject.toml`, `uv sync` updates `uv.lock`. Before using a flag, config key or function option
-the code does not already use, check `--help`, the docs or the installed source: several obvious
-ones do not exist on these versions.
+the same list is in [CLAUDE.md](../CLAUDE.md), and both must match. The Spark image, Iceberg's
+two jars with their checksums and pytest for the in-image tests are pinned in `spark/Dockerfile`
+([The Spark image](#the-spark-image)). After changing a pin in `pyproject.toml`, `uv sync`
+updates `uv.lock`. Before using a flag, config key or function option the code does not already
+use, check `--help`, the docs or the installed source: several obvious ones do not exist on these
+versions.
 
 **DuckDB.** Python and dbt must run the same version (spec 6.5):
 

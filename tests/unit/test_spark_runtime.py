@@ -1,0 +1,181 @@
+import dataclasses
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+
+from mini_lakehouse import spark_runtime
+from mini_lakehouse.lakehouse import writer_lock
+from mini_lakehouse.settings import Settings
+from mini_lakehouse.spark_runtime import (
+    ReadOnlyWarehouse,
+    SparkJobFailed,
+    SparkUnavailable,
+    catalog_conf,
+    parse_result,
+    run_spark,
+    spark_command,
+)
+
+
+@pytest.fixture
+def S(tmp_path):
+    return dataclasses.replace(Settings.from_env(), warehouse="w1", lock_path=tmp_path / "lock")
+
+
+class FakeRun:
+    """Stands in for subprocess.run: records every call and answers with the chosen values.
+
+    `docker image inspect` exits 0, or 1 when `image_missing`. Any other command gets
+    `completed()`, or whatever `side_effect` returns when one is set.
+    """
+
+    def __init__(self):
+        self.calls = []
+        self.returncode = 0
+        self.stdout = ""
+        self.stderr = ""
+        self.image_missing = False
+        self.side_effect = None
+
+    def completed(self):
+        return subprocess.CompletedProcess([], self.returncode, self.stdout, self.stderr)
+
+    def __call__(self, *args, **kwargs):
+        self.calls.append(SimpleNamespace(args=args, kwargs=kwargs))
+        command = args[0]
+        if command[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(command, int(self.image_missing), "", "")
+        if self.side_effect is not None:
+            return self.side_effect(*args, **kwargs)
+        return self.completed()
+
+
+@pytest.fixture
+def fake_run(monkeypatch):
+    fake = FakeRun()
+    monkeypatch.setattr(spark_runtime.subprocess, "run", fake)
+    return fake
+
+
+def test_catalog_conf_is_exactly_the_verified_settings():
+    assert catalog_conf("lake", "w1") == {
+        "spark.sql.catalog.lake": "org.apache.iceberg.spark.SparkCatalog",
+        "spark.sql.catalog.lake.catalog-impl": "org.apache.iceberg.rest.RESTCatalog",
+        "spark.sql.catalog.lake.uri": "http://lakekeeper:8181/catalog",
+        "spark.sql.catalog.lake.warehouse": "w1",
+        "spark.sql.catalog.lake.header.X-Iceberg-Access-Delegation": "vended-credentials",
+    }
+    extra = catalog_conf("source", "w2", read_only=True)
+    assert extra["spark.sql.catalog.source.rest-metrics-reporting-enabled"] == "false"
+
+
+def test_command_runs_spark_submit_in_the_compose_service(S):
+    cmd = spark_command("maintenance.py", ["--apply"], S, {"lake": "w1"})
+    assert cmd[:7] == ["docker", "compose", "--profile", "spark", "run", "--rm", "-T"]
+    assert ["-e", "LAKEHOUSE_SPARK_RUNTIME=1"] == cmd[7:9]
+    assert cmd[9:11] == ["spark", "/opt/spark/bin/spark-submit"]
+    assert cmd[cmd.index("--master") + 1] == "local[2]"
+    assert cmd[cmd.index("--driver-memory") + 1] == "1g"
+    assert "spark.sql.session.timeZone=UTC" in cmd
+    assert (
+        "spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions"
+        in cmd
+    )
+    assert cmd[-2:] == ["/opt/mini-lakehouse/spark/jobs/maintenance.py", "--apply"]
+
+
+def test_no_storage_key_anywhere_in_the_command(S):
+    text = " ".join(spark_command("ping.py", [], S, {"lake": "w1"})).lower()
+    for word in ("access-key", "secret", "session-token", "seaweed", "aws_"):
+        assert word not in text
+
+
+def test_parse_result_takes_the_last_result_line():
+    out = 'noise\nRESULT {"a": 1}\nmore\nRESULT {"a": 2}\n'
+    assert parse_result(out) == {"a": 2}
+    with pytest.raises(SparkJobFailed):
+        parse_result("no result here")
+
+
+def test_a_result_line_that_is_not_json_fails_the_job():
+    with pytest.raises(SparkJobFailed, match="not JSON"):
+        parse_result("RESULT {not json\n")
+
+
+def test_a_writing_job_refuses_a_read_only_warehouse_before_anything_runs(S, fake_run):
+    with pytest.raises(ReadOnlyWarehouse, match="lakehouse_full"):
+        run_spark("maintenance.py", [], S, catalogs={"lake": "lakehouse_full"}, writes=True)
+    assert fake_run.calls == []
+
+
+def test_a_read_only_catalog_may_be_on_the_list(S, fake_run):
+    fake_run.stdout = 'RESULT {"ok": true}\n'
+    result = run_spark(
+        "climate.py",
+        [],
+        S,
+        catalogs={"lake": "w1", "source": "lakehouse_full"},
+        writes=True,
+        read_only=("source",),
+    )
+    assert result == {"ok": True}
+
+
+def test_a_writing_job_holds_the_writer_lock_and_a_reading_one_does_not(S, fake_run):
+    fake_run.stdout = "RESULT {}\n"
+    with writer_lock(S):
+        run_spark("ping.py", [], S, catalogs={"lake": "w1"}, writes=False)  # does not wait
+
+    def assert_locked(*a, **k):  # called as subprocess.run: the lock must be taken by now
+        with pytest.raises(TimeoutError), writer_lock(S, timeout_seconds=0.2):
+            pass
+        return fake_run.completed()
+
+    fake_run.side_effect = assert_locked
+    run_spark("maintenance.py", [], S, catalogs={"lake": "w1"}, writes=True)
+
+
+def test_the_memory_limit_reaches_compose_through_the_environment(S, fake_run):
+    fake_run.stdout = "RESULT {}\n"
+    run_spark("ping.py", [], S, catalogs={"lake": "w1"}, writes=False)
+    assert fake_run.calls[-1].kwargs["env"]["LAKEHOUSE_SPARK_MEMORY"] == "3g"
+
+
+def test_exit_137_is_reported_as_the_memory_limit(S, fake_run):
+    fake_run.returncode = 137
+    with pytest.raises(SparkJobFailed, match="memory limit of 3g.*LAKEHOUSE_SPARK_MEMORY"):
+        run_spark("ping.py", [], S, catalogs={"lake": "w1"}, writes=False)
+
+
+def test_a_missing_image_or_docker_fails_before_the_lock_naming_make_spark_image(S, fake_run):
+    fake_run.image_missing = True  # `docker image inspect mini-lakehouse-spark` exits 1
+    # The lock is held here, so a runner that asked for it first would time out.
+    with writer_lock(S), pytest.raises(SparkUnavailable, match="make spark-image"):
+        run_spark("maintenance.py", [], S, catalogs={"lake": "w1"}, writes=True)
+
+
+def test_without_a_docker_command_the_runner_names_make_spark_image(S, monkeypatch):
+    def no_docker(*args, **kwargs):
+        raise FileNotFoundError(2, "No such file or directory", "docker")
+
+    monkeypatch.setattr(spark_runtime.subprocess, "run", no_docker)
+    with pytest.raises(SparkUnavailable, match="make spark-image"):
+        run_spark("ping.py", [], S, catalogs={"lake": "w1"}, writes=False)
+
+
+def test_a_failed_job_carries_the_last_40_lines_of_its_stderr(S, fake_run):
+    # Later tests match on the job's own error text, so it must be in the exception's message.
+    fake_run.returncode = 1
+    fake_run.stderr = "".join(f"line {n}\n" for n in range(50))
+    with pytest.raises(SparkJobFailed, match="line 49") as err:
+        run_spark("ping.py", [], S, catalogs={"lake": "w1"}, writes=False)
+    assert err.value.returncode == 1
+    assert err.value.stderr_tail.splitlines() == [f"line {n}" for n in range(10, 50)]
+    assert "line 9\n" not in str(err.value)
+
+
+def test_a_job_that_prints_no_result_fails_with_its_stderr(S, fake_run):
+    fake_run.stderr = "WARN the job ended early\n"
+    with pytest.raises(SparkJobFailed, match="the job ended early"):
+        run_spark("ping.py", [], S, catalogs={"lake": "w1"}, writes=False)

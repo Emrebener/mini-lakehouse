@@ -1,3 +1,5 @@
+import os
+
 from mini_lakehouse.settings import REPO_ROOT, Settings
 
 ENV = [
@@ -50,3 +52,21 @@ def test_an_empty_warehouse_name_means_the_main_warehouse(monkeypatch):
     # `LAKEHOUSE_WAREHOUSE= make ...` must not slip past the checks that guard the main one.
     monkeypatch.setenv("LAKEHOUSE_WAREHOUSE", "")
     assert Settings.from_env().warehouse == "lakehouse"
+
+
+def test_spark_and_retention_defaults(monkeypatch):
+    for name in list(os.environ):
+        if name.startswith("LAKEHOUSE_"):
+            monkeypatch.delenv(name)
+    s = Settings.from_env()
+    assert (s.spark_memory, s.spark_heap, s.spark_cores) == ("3g", "1g", 2)
+    assert (s.expire_days, s.expire_keep, s.orphan_days) == (7, 5, 3)
+    assert s.read_only_warehouses == ("lakehouse_full",)
+    assert (s.climate_source, s.climate_warehouse) == ("lakehouse_full", "lakehouse_climate")
+
+
+def test_read_only_warehouses_is_a_comma_separated_list(monkeypatch):
+    monkeypatch.setenv("LAKEHOUSE_READ_ONLY_WAREHOUSES", "lakehouse_full, archive")
+    assert Settings.from_env().read_only_warehouses == ("lakehouse_full", "archive")
+    monkeypatch.setenv("LAKEHOUSE_READ_ONLY_WAREHOUSES", "")
+    assert Settings.from_env().read_only_warehouses == ()

@@ -22,6 +22,22 @@ class Settings:
     compact_delete_share: float
     compact_delete_files: int
     compact_small_files: int
+    # Spark (spark_runtime.py): the container's memory limit, the driver's heap inside it, and N
+    # in local[N]. The defaults are the Spark spike's one finished configuration (Spark spec 7.3).
+    spark_memory: str
+    spark_heap: str
+    spark_cores: int
+    # Spark's maintenance keeps snapshots for this many days and never fewer than this many per
+    # table, and removes a file that no metadata references once it is this many days old.
+    expire_days: int
+    expire_keep: int
+    orphan_days: int
+    # Warehouses that no Spark job that writes, and no reclaim, may change; by default the one
+    # that holds the evidence for the full-history measurement.
+    read_only_warehouses: tuple[str, ...]
+    # The climate job reads RAW from the first warehouse and writes its tables to the second.
+    climate_source: str
+    climate_warehouse: str
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -44,4 +60,18 @@ class Settings:
             compact_delete_share=float(env.get("LAKEHOUSE_COMPACT_DELETE_SHARE", "0.10")),
             compact_delete_files=int(env.get("LAKEHOUSE_COMPACT_DELETE_FILES", "100")),
             compact_small_files=int(env.get("LAKEHOUSE_COMPACT_SMALL_FILES", "100")),
+            spark_memory=env.get("LAKEHOUSE_SPARK_MEMORY", "3g"),
+            spark_heap=env.get("LAKEHOUSE_SPARK_HEAP", "1g"),
+            spark_cores=int(env.get("LAKEHOUSE_SPARK_CORES", "2")),
+            expire_days=int(env.get("LAKEHOUSE_EXPIRE_DAYS", "7")),
+            expire_keep=int(env.get("LAKEHOUSE_EXPIRE_KEEP", "5")),
+            orphan_days=int(env.get("LAKEHOUSE_ORPHAN_DAYS", "3")),
+            # Comma-separated; empty means none.
+            read_only_warehouses=tuple(
+                name.strip()
+                for name in env.get("LAKEHOUSE_READ_ONLY_WAREHOUSES", "lakehouse_full").split(",")
+                if name.strip()
+            ),
+            climate_source=env.get("LAKEHOUSE_CLIMATE_SOURCE", "lakehouse_full"),
+            climate_warehouse=env.get("LAKEHOUSE_CLIMATE_WAREHOUSE", "lakehouse_climate"),
         )

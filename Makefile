@@ -1,4 +1,4 @@
-.PHONY: setup up down warehouse lint test test-integration dev load backfill backfill-all full-refresh compact reclaim maintain spark-image test-spark
+.PHONY: setup up down warehouse lint test test-integration dev load backfill backfill-all full-refresh compact reclaim maintain climate climate-check spark-image test-spark
 
 CURRENT_YEAR := $(shell date -u +%Y)
 
@@ -103,3 +103,15 @@ reclaim:
 # writer lock. ARGS="--keep 1 --tables marts.fct_daily_weather" changes the retention for one run.
 maintain:
 	uv run python -m mini_lakehouse.spark_runtime maintain $(ARGS)
+
+# The climate job: station_month and station_normal from the RAW of LAKEHOUSE_CLIMATE_SOURCE
+# (default lakehouse_full, only read) into LAKEHOUSE_CLIMATE_WAREHOUSE (default
+# lakehouse_climate), writing only what changed, under the writer lock.
+climate:
+	uv run python -m mini_lakehouse.spark_runtime climate
+
+# The job's monthly half over LAKEHOUSE_WAREHOUSE's RAW (default lakehouse, only read) into the
+# namespace climate_check of LAKEHOUSE_CLIMATE_WAREHOUSE, compared with LAKEHOUSE_WAREHOUSE's
+# marts.fct_station_month; fails if any station-month differs.
+climate-check:
+	uv run python -m mini_lakehouse.climate_check

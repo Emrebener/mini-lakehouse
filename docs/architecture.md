@@ -64,6 +64,7 @@ differs.
 |---|---|---|---|
 | `lakehouse` (the main one, `MAIN_WAREHOUSE` in `settings.py`) | `warehouse/` | `make up` | The default years in RAW, STAGING and MARTS |
 | `lakehouse_full` | `lakehouse_full/` | For the full-history measurement ([measurements](measurements.md#the-load)); `make warehouse NAME=lakehouse_full` creates the same | Every year NOAA publishes, in RAW only |
+| `lakehouse_climate` | `lakehouse_climate/` | `make warehouse NAME=lakehouse_climate`, before the first `make climate` | The climate job's tables: `climate.station_month` and `climate.station_normal` from `lakehouse_full`'s RAW, and `climate_check.station_month` from `lakehouse`'s ([The climate job](#the-climate-job)) |
 | `test_<8 hex>` | `test_<8 hex>/` | Each integration test session | Fixture data. At the end of the session its tables are dropped with purge, the folders of tables that tests dropped with DuckDB are reclaimed, and the warehouse is deleted: the catalog deletes every file, and only empty directories stay ([development.md](development.md#the-test-warehouse)). |
 | Any other `NAME` | `NAME/` | `make warehouse NAME=...` | Whatever is loaded into it |
 
@@ -406,11 +407,11 @@ writer at a time is enforced twice:
 | `run_dbt` (`python -m mini_lakehouse.dbt_runtime`, `make full-refresh`) | `dbt_runtime.py` |
 | `make compact` | `maintenance.main` |
 | `make reclaim ARGS=--apply`, the deleted-warehouse mode included | `reclaim.reclaim`, `reclaim.reclaim_deleted_warehouse` |
-| Every Spark job that writes, whatever the warehouse: `make maintain ARGS=--apply`, the op `spark_maintenance` | `spark_runtime.run_spark`, around the container's whole run |
+| Every Spark job that writes, whatever the warehouse: `make maintain ARGS=--apply`, the op `spark_maintenance`, `make climate`, `make climate-check` | `spark_runtime.run_spark`, around the container's whole run |
 
 `sync_table` and `compact` do not take it: their callers do. `run_spark` takes it itself, so
-nothing that holds it may call `run_spark` or `maintain`: the op `spark_maintenance` takes no
-lock itself. Reads need no lock: `make maintain` without `--apply` takes none.
+nothing that holds it may call `run_spark`, `maintain` or `climate`: the op `spark_maintenance`
+takes no lock itself. Reads need no lock: `make maintain` without `--apply` takes none.
 
 The watermarks also assume the host's clock never goes back: rows stamped after the clock was set
 back would sort before the watermark and be skipped until a full refresh. Nothing checks for it.
@@ -531,3 +532,53 @@ like an orphan, so Iceberg's procedure refuses a cutoff less than 24 hours old. 
 too, before it touches the first table. Only the tests and the practice measurement pass the
 job's `--allow-recent-orphans` (with `--apply`): the job then calls Iceberg's Action API through
 PySpark's gateway to the JVM (`remove_recent_orphans`), the route the procedure's error names.
+
+## The climate job
+
+`spark/jobs/climate.py` runs in the Spark container, started by `spark_runtime.climate`
+(`make climate`; Spark spec,
+[9](superpowers/specs/2026-12-05-spark-second-engine-design.md#9-the-batch-job)). One session
+has two catalogs. It reads RAW through `source`, the warehouse `LAKEHOUSE_CLIMATE_SOURCE` names
+(default `lakehouse_full`), with metrics reporting off. It writes through `lake`, the warehouse
+`LAKEHOUSE_CLIMATE_WAREHOUSE` names (default `lakehouse_climate`). The runner refuses a target on
+the read-only list; the source may be on it.
+
+| Table | One row per | Columns |
+|---|---|---|
+| `climate.station_month` | Station and month, over every year in the source | `fct_station_month`'s, less its surrogate key and `_is_deleted`. Partitioned by the year of `month_start`. |
+| `climate.station_normal` | Station and calendar month (1 to 12) | The mean over the normal period (1991 to 2020) of that month's `avg_tmax_c`, `avg_tmin_c` and `total_prcp_mm`, and for each, the number of years that had a value. No minimum number of years. |
+
+- **The rules are dbt's,** written once more in PySpark in `spark/jobs/weather.py`: which
+  observations count, a station-day, a station-month. The sums run on exact decimals, so a rerun
+  gets the same doubles whatever order the rows arrive in.
+- **One scan of RAW.** The months are computed once and stored on the container's disk, as a
+  local checkpoint. `station_normal` is computed from `station_month` as just written.
+- **Only what changed is written.** The first run creates each table with the DataFrame writer.
+  A later run compares the result with the table (`changes` in `weather.py`): the new rows, the
+  changed rows, and the keys that are gone. The job stores this change set too, counts it, and
+  applies it in one `MERGE`: `WHEN MATCHED AND s._gone THEN DELETE`, `WHEN MATCHED THEN UPDATE`,
+  `WHEN NOT MATCHED AND NOT s._gone THEN INSERT`, every column named. With no change it runs no
+  `MERGE`, because an empty one still commits a snapshot (Spark spec, section
+  [19](superpowers/specs/2026-12-05-spark-second-engine-design.md#19-changes-during-the-build)).
+  So an unchanged rerun writes nothing.
+- **No tombstones.** Spark's `MERGE` can delete, so a station-month whose observations are gone
+  is deleted outright, in the same commit as the other changes. dbt's incremental merge can only
+  insert and update. So the dbt difference marts write a gone row as a tombstone
+  (`_is_deleted = true`), and a post-hook deletes it in a second commit
+  ([dbt.md](dbt.md#tombstones)).
+- **Copy-on-write,** Iceberg's default for `MERGE` (`write.merge.mode`): it rewrites the data
+  files that hold a changed row, and writes no delete file. DuckDB reads both tables.
+- **The result** gives `source_rows`, the `total-records` of RAW's current snapshot, and for each
+  table: whether it was created, its rows, the rows inserted, updated and deleted, and the
+  snapshot written (null when nothing was). `total-records` counts every row in the data files,
+  also one that a delete file removes, so after the sync has corrected rows it is more than the
+  rows the job reads.
+
+**The cross-check.** `python -m mini_lakehouse.climate_check` (`make climate-check`) runs the
+job's monthly half over the RAW of `LAKEHOUSE_WAREHOUSE` (default `lakehouse`), into the
+namespace `climate_check` of `lakehouse_climate`. Then DuckDB compares it with that warehouse's
+`marts.fct_station_month`. Both come from the same RAW, so they must agree: the same
+station-months, the same counts and snow totals, and averages and precipitation totals within
+1e-9 relative. The two engines divide a decimal sum by its count in different ways, so an
+average can differ in its last digit. `tests/integration/test_spark_climate.py` runs the same
+comparison on the fixture.

@@ -10,6 +10,7 @@ A job prints its result last, as one line: RESULT_PREFIX and a JSON object.
 
     python -m mini_lakehouse.spark_runtime maintain [--apply] [--older-than ISO_TIME] [--keep N]
         [--orphans-older-than ISO_TIME] [--tables NS.TABLE[,NS.TABLE...]]
+    python -m mini_lakehouse.spark_runtime climate
 """
 
 import argparse
@@ -247,6 +248,42 @@ def maintain(
     )
 
 
+def climate(
+    settings: Settings,
+    *,
+    source: str | None = None,
+    target: str | None = None,
+    namespace: str = "climate",
+    normal_period: tuple[int, int] = (1991, 2020),
+    months_only: bool = False,
+) -> dict:
+    """Run spark/jobs/climate.py and return its result: station_month and station_normal, from
+    the RAW of `source` into the namespace `namespace` of `target`.
+
+    `source` defaults to settings.climate_source (lakehouse_full) and is only read, with metrics
+    reporting off; it may be on the read-only list. `target` defaults to
+    settings.climate_warehouse (lakehouse_climate) and is written, so the job holds the writer
+    lock and is refused when `target` is on the read-only list. `normal_period` is the first and
+    last year of the normals; `months_only` leaves station_normal out.
+    """
+    first_year, last_year = normal_period
+    args = ["--namespace", namespace]
+    args += ["--normal-first", str(first_year), "--normal-last", str(last_year)]
+    if months_only:
+        args.append("--months-only")
+    return run_spark(
+        "climate.py",
+        args,
+        settings,
+        catalogs={
+            "lake": target or settings.climate_warehouse,
+            "source": source or settings.climate_source,
+        },
+        read_only=("source",),
+        writes=True,
+    )
+
+
 def _count(number: int, noun: str) -> str:
     """`1 file`, `2 files`."""
     return f"{number} {noun}" + ("" if number == 1 else "s")
@@ -284,19 +321,51 @@ def print_maintenance(result: dict) -> None:
     )
 
 
+def climate_line(name: str, table: dict) -> str:
+    """One table's line of a climate result, as `make climate` prints it."""
+    if table["snapshot_id"] is None:
+        written = "nothing to write"
+    else:
+        how = "created" if table["created"] else "merged"
+        written = f"{how} in snapshot {table['snapshot_id']}"
+    return (
+        f"{name}: {table['rows']:,} rows; {table['inserted']:,} inserted, "
+        f"{table['updated']:,} updated, {table['deleted']:,} deleted; {written}"
+    )
+
+
+def print_climate(result: dict) -> None:
+    """The source's row count, then one line per table of a climate result."""
+    print(
+        f"Source: {result['source_rows']:,} rows in raw.ghcn_daily "
+        "(its current snapshot's total-records)"
+    )
+    for name, table in result["tables"].items():
+        print(climate_line(name, table))
+
+
 def main(argv: Sequence[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m mini_lakehouse.spark_runtime",
-        description="Run a Spark job on LAKEHOUSE_WAREHOUSE (default lakehouse).",
+        description="Run a Spark job in the Compose service spark.",
     )
     jobs = parser.add_subparsers(dest="job", required=True)
+    jobs.add_parser(
+        "climate",
+        description=(
+            "Build station_month and station_normal (1991 to 2020) in the namespace climate of "
+            "LAKEHOUSE_CLIMATE_WAREHOUSE (default lakehouse_climate), from the RAW of "
+            "LAKEHOUSE_CLIMATE_SOURCE (default lakehouse_full), which is only read. Writes only "
+            "what changed, under the writer lock."
+        ),
+    )
     maintenance = jobs.add_parser(
         "maintain",
         description=(
-            "Report what snapshot expiry would free and which orphan files there are; with "
-            "--apply, expire the snapshots and remove the orphan files. The retention comes from "
-            "LAKEHOUSE_EXPIRE_DAYS, LAKEHOUSE_EXPIRE_KEEP and LAKEHOUSE_ORPHAN_DAYS. A time "
-            "without a zone is UTC."
+            "On LAKEHOUSE_WAREHOUSE (default lakehouse): report what snapshot expiry would free "
+            "and which orphan files there are; with --apply, expire the snapshots and remove the "
+            "orphan files. The retention comes from LAKEHOUSE_EXPIRE_DAYS, LAKEHOUSE_EXPIRE_KEEP "
+            "and LAKEHOUSE_ORPHAN_DAYS. A time without a zone is UTC."
         ),
     )
     maintenance.add_argument(
@@ -321,6 +390,9 @@ def main(argv: Sequence[str]) -> int:
         "--tables", metavar="NS.TABLE[,NS.TABLE...]", help="only these tables (default: every one)"
     )
     args = parser.parse_args(argv)
+    if args.job == "climate":
+        print_climate(climate(Settings.from_env()))
+        return 0
     result = maintain(
         Settings.from_env(),
         apply=args.apply,

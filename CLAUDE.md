@@ -51,10 +51,12 @@ Breaking one of these breaks the project. The link after each gives the detail.
    `make load`, `compact`, `full-refresh`, `backfill`, `backfill-all`, `reclaim` and `maintain`
    (these two only with `ARGS=--apply`) and the dbt wrapper all use `lakehouse` unless
    `LAKEHOUSE_WAREHOUSE` says otherwise (`make backfill` and `backfill-all` also take
-   `WAREHOUSE=`). Reads are fine.
+   `WAREHOUSE=`). `make climate` and `make climate-check` write to `lakehouse_climate`
+   (`LAKEHOUSE_CLIMATE_WAREHOUSE`) and only read `lakehouse_full` and `lakehouse`. Reads are fine.
 10. **No storage keys in clients.** DuckDB, in Python and in dbt, attaches without authorization
     and gets vended, per-table credentials from the catalog (`AUTHORIZATION_TYPE 'none'` in
-    `lakehouse.connect`; `authorization_type: NONE` and `VENDED_CREDENTIALS` in `catalogs.yml`).
+    `lakehouse.attach`, which `connect` uses; `authorization_type: NONE` and `VENDED_CREDENTIALS`
+    in `catalogs.yml`).
     Only Lakekeeper's warehouse credential holds the key. Never put an S3 key in code, profiles,
     tests or examples. [architecture.md](docs/architecture.md#access-model)
 11. **Never regenerate or delete `.env`, and never remove the Compose volumes**
@@ -97,6 +99,10 @@ make reclaim               # lists the dead folders of dropped tables (reads onl
                            # the catalog delete them; ARGS=--list-deleted, ARGS="--deleted-warehouse NAME"
 make maintain              # Spark: what snapshot expiry would free, and the orphan files (reads only);
                            # ARGS=--apply expires and removes; ARGS="--keep 1 --tables ns.t" for one run
+make climate               # Spark: station_month and station_normal from lakehouse_full's RAW into
+                           # lakehouse_climate, writing only what changed
+make climate-check         # Spark's months from lakehouse's RAW into lakehouse_climate's namespace
+                           # climate_check, compared with lakehouse's fct_station_month
 uv run python -m mini_lakehouse.dbt_runtime build --select stg_ghcn__stations   # dbt, done right
 
 uv run pytest tests/integration/test_sync.py::test_unchanged_source_writes_nothing -m integration

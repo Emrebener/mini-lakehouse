@@ -301,6 +301,47 @@ storage key, and reads the bucket only through SeaweedFS's shell (`fs.ls`, `fs.d
 
   Then run `--apply` again.
 
+## The climate job
+
+```bash
+make warehouse NAME=lakehouse_climate   # once, before the first run
+make climate                            # station_month and station_normal, into lakehouse_climate
+make climate-check                      # Spark's months against dbt's, on lakehouse's RAW
+```
+
+`python -m mini_lakehouse.spark_runtime climate` runs `spark/jobs/climate.py` in the Spark
+container. Build the image first with `make spark-image`. How the job works:
+[architecture.md](architecture.md#the-climate-job).
+
+- **What it reads and writes.** It reads RAW (`raw.ghcn_daily`) of `LAKEHOUSE_CLIMATE_SOURCE`
+  (default `lakehouse_full`) and writes `climate.station_month` and `climate.station_normal`
+  (1991 to 2020) in `LAKEHOUSE_CLIMATE_WAREHOUSE` (default `lakehouse_climate`)
+  ([Settings](#settings)). It takes the writer lock, and refuses a target on the read-only list
+  (`LAKEHOUSE_READ_ONLY_WAREHOUSES`). It never writes to its source.
+- **What it prints:**
+
+  ```
+  Source: <n> rows in raw.ghcn_daily (its current snapshot's total-records)
+  station_month: <n> rows; <n> inserted, <n> updated, <n> deleted; created in snapshot <id>
+  station_normal: <n> rows; 0 inserted, 0 updated, 0 deleted; nothing to write
+  ```
+
+  A table it changed ends with `created in snapshot <id>` or `merged in snapshot <id>`; one it
+  left alone ends with `nothing to write`.
+- **A rerun** writes only what changed since the last one, in one `MERGE` per table. With
+  nothing changed it writes no snapshot.
+- **A source without RAW** stops the job before it writes anything: `Refused: there is no table
+  source.raw.ghcn_daily to read. ...`.
+
+**The cross-check.** `python -m mini_lakehouse.climate_check` runs the job's monthly half over
+the RAW of `LAKEHOUSE_WAREHOUSE` (default `lakehouse`, only read) into the namespace
+`climate_check` of `LAKEHOUSE_CLIMATE_WAREHOUSE`, under the writer lock. It then compares that
+`station_month` with the same warehouse's `marts.fct_station_month` in DuckDB, and prints
+`<n> station-months compared, <n> differ`. It exits 1 if any station-month differs: one that only
+one table has, a count or snow total that differs, or an average or precipitation total more
+than 1e-9 relative apart. Each run replaces what the last one left in `climate_check` by a
+`MERGE`, as above.
+
 ## Full refresh
 
 ```bash
@@ -339,6 +380,8 @@ Prefix a command with `env NAME=value` to change one.
 | `LAKEHOUSE_SPARK_HEAP` | `1g` | The Spark driver's heap (`--driver-memory`), inside that limit |
 | `LAKEHOUSE_SPARK_CORES` | `2` | N in `local[N]`: the threads Spark runs tasks on |
 | `LAKEHOUSE_READ_ONLY_WAREHOUSES` | `lakehouse_full` | Comma-separated; empty means none. A Spark job that writes, and `make reclaim ARGS=--apply`, refuse these warehouses. |
+| `LAKEHOUSE_CLIMATE_SOURCE` | `lakehouse_full` | The warehouse whose RAW `make climate` reads; only read |
+| `LAKEHOUSE_CLIMATE_WAREHOUSE` | `lakehouse_climate` | The warehouse `make climate` and `make climate-check` write their tables to |
 
 The `lakehouse` Dagster resource can override `warehouse`, `lock_path` and `max_delete_share` for
 one run, through its config. DuckDB in Python spills to `.tmp/` in the repository
@@ -499,6 +542,8 @@ echo "fs.ls /buckets/lakehouse" | docker compose exec -T seaweedfs weed shell   
 | `make up` fails, or the services are unhealthy | A service did not start | `docker compose ps` and `docker compose logs --tail 200 <service>`. `make down` then `make up` restarts them; the volumes stay. |
 | `SparkJobFailed: maintenance.py was killed at the container's memory limit of 3g (exit 137). Raise LAKEHOUSE_SPARK_MEMORY, ...` (not retried) | The Spark container reached its memory limit and the kernel killed it | Raise `LAKEHOUSE_SPARK_MEMORY`, or lower `LAKEHOUSE_SPARK_HEAP` or `LAKEHOUSE_SPARK_CORES` ([Settings](#settings)), and check the host's free memory. A table whose expiry had committed is correct; files it had not deleted yet are orphans, which a later run removes once they are old enough. |
 | `Refused: the orphan cutoff <time> is less than 24 hours ago. ...` from `make maintain` | `--orphans-older-than`, or `LAKEHOUSE_ORPHAN_DAYS=0`, gave a cutoff less than 24 hours ago | Nothing was done. Give a cutoff at least a day ago: a file that a write still in progress has not committed yet would look like an orphan. |
+| `Refused: there is no table source.raw.ghcn_daily to read. ...` from `make climate` or `make climate-check` | The warehouse read as the source (`LAKEHOUSE_CLIMATE_SOURCE`; for the check, `LAKEHOUSE_WAREHOUSE`) has no `raw.ghcn_daily` | Nothing was written. Check the setting, and that the warehouse is loaded. |
+| `make climate-check` prints `<n> station-months compared, <n> differ` with a non-zero count, and exits 1 | Spark's monthly figures and dbt's `fct_station_month` disagree on the same RAW | A finding, not a flake. Compare the two tables row by row in DuckDB: attach `lakehouse_climate` next to `lake` with `lakehouse.attach`, and look for the station-months that `climate_check.compare_station_months` counts. |
 | `The audit's prediction differs from what expiry deleted: <table>: predicted <n>, deleted <n> data and <n> delete files` | Iceberg expired another set of snapshots or files than the audit assumed, for example after a rollback left a history that is not a single line (reasoning: never seen) | The snapshots are expired and the files deleted, and the tables stay readable: Iceberg deletes only files that no kept snapshot references. Keep the message, the record of the run, and look for the cause before the next `--apply`. |
 
 Duplicated live keys in one year of `raw.ghcn_daily`:

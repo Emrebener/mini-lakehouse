@@ -64,7 +64,7 @@ job's `SparkJobFailed` ends with the last 40 lines of each, the job's own last.
 | Module (`src/mini_lakehouse/`) | What it holds |
 |---|---|
 | `settings.py` | `Settings.from_env()` and every environment variable's default; `REPO_ROOT`, `MAIN_WAREHOUSE`; `ReadOnlyWarehouse` (`spark_runtime` exports it too) |
-| `lakehouse.py` | `connect` (DuckDB with the catalog attached as `lake`), `writer_lock`, `latest_snapshot_id`, `LakehouseUnavailable` |
+| `lakehouse.py` | `connect` (DuckDB with the catalog attached as `lake`), `attach` (one more warehouse, with the same options), `writer_lock`, `latest_snapshot_id`, `LakehouseUnavailable` |
 | `tables.py` | `TableSpec`, the five RAW tables, `ensure_table` |
 | `source.py` | `GhcnSource`: the SQL that reads NOAA's files; `elements_sql` for the committed CSV |
 | `changes.py` | `validate_source`, `compute_changes`, `SourceError` |
@@ -72,7 +72,8 @@ job's `SparkJobFailed` ends with the last 40 lines of each, the job's own last.
 | `maintenance.py` | Compaction; `python -m mini_lakehouse.maintenance` (`make compact`) |
 | `backfill.py` | `python -m mini_lakehouse.backfill` (`make backfill-all`) |
 | `dbt_runtime.py` | `check_driver`, `dbt_env`, `run_dbt`; `python -m mini_lakehouse.dbt_runtime` |
-| `spark_runtime.py` | `run_spark`, `spark_command`, `SparkJobFailed`: runs a job of `spark/jobs/` in the Compose service ([The Spark image](#the-spark-image)); `maintain`, which runs `spark/jobs/maintenance.py`; `python -m mini_lakehouse.spark_runtime maintain` (`make maintain`, [operations.md](operations.md#snapshot-expiry-and-orphan-files)) |
+| `spark_runtime.py` | `run_spark`, `spark_command`, `SparkJobFailed`: runs a job of `spark/jobs/` in the Compose service ([The Spark image](#the-spark-image)); `maintain`, which runs `spark/jobs/maintenance.py`; `python -m mini_lakehouse.spark_runtime maintain` (`make maintain`, [operations.md](operations.md#snapshot-expiry-and-orphan-files)); `climate`, which runs `spark/jobs/climate.py`; `python -m mini_lakehouse.spark_runtime climate` (`make climate`, [operations.md](operations.md#the-climate-job)) |
+| `climate_check.py` | `compare_station_months` and `differing_station_months` (Spark's `station_month` against dbt's `fct_station_month`, in DuckDB); `python -m mini_lakehouse.climate_check` (`make climate-check`) |
 | `catalog.py` | Lakekeeper's REST catalog and management API: `rest`, `management`, listing tables, views and namespaces (top-level; `child_namespaces` for those under one), `table_location`, `view_location`, `drop_table`, `register_table`, `create_namespace`, `delete_warehouse`, `CatalogError` |
 | `store.py` | Reads of SeaweedFS's filer through `weed shell`: `folder_bytes` and `folder_sizes` (`fs.du`, several folders in one call), `entries` (`fs.ls`), `metadata_files`, `to_filer_path` and `to_s3_uri` |
 | `reclaim.py` | `purge_tables` (drops every table of a warehouse with purge, so the catalog deletes its files; refuses the main warehouse unless `allow_main=True`), `warehouse_folder`; the pure `dead_folders` and `dead_prefixes`, `find_dead`, `find_deleted`, `reclaim`, `reclaim_deleted_warehouse`; `python -m mini_lakehouse.reclaim` (`make reclaim`, [operations.md](operations.md#reclaiming-dead-folders)) |

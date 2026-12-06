@@ -13,6 +13,7 @@ from mini_lakehouse.spark_runtime import (
     SparkJobFailed,
     SparkUnavailable,
     catalog_conf,
+    climate,
     maintain,
     parse_result,
     run_spark,
@@ -257,3 +258,49 @@ def test_the_cli_prints_a_line_per_table_and_a_total(S, fake_run, monkeypatch, c
         "Total, 2 tables: expiry would free 7 files, 12,445 bytes; 1 orphan file to remove. "
         "A dry run: nothing was changed (--apply deletes them)."
     )
+
+
+def test_climate_reads_the_source_and_writes_the_target_under_the_lock(S, fake_run):
+    fake_run.stdout = 'RESULT {"job": "climate"}\n'
+    climate(S)
+    args = " ".join(fake_run.calls[-1].args[0])
+    assert "spark.sql.catalog.source.warehouse=lakehouse_full" in args
+    assert "spark.sql.catalog.source.rest-metrics-reporting-enabled=false" in args
+    assert "spark.sql.catalog.lake.warehouse=lakehouse_climate" in args
+    assert "--normal-first 1991 --normal-last 2020" in args
+    with pytest.raises(ReadOnlyWarehouse):
+        climate(S, target="lakehouse_full")
+
+
+def test_climate_passes_the_namespace_and_months_only(S, fake_run):
+    fake_run.stdout = 'RESULT {"job": "climate"}\n'
+    climate(S, source="w1", target="w2", namespace="climate_check", months_only=True)
+    args = fake_run.calls[-1].args[0]
+    assert args[args.index("--namespace") + 1] == "climate_check" and "--months-only" in args
+    joined = " ".join(args)
+    assert "spark.sql.catalog.source.warehouse=w1" in joined
+    assert "spark.sql.catalog.lake.warehouse=w2" in joined
+
+
+def test_the_climate_cli_prints_the_source_rows_and_a_line_per_table(
+    S, fake_run, monkeypatch, capsys
+):
+    monkeypatch.setattr(spark_runtime.Settings, "from_env", lambda: S)
+    month = {"created": True, "rows": 4, "inserted": 4, "updated": 0, "deleted": 0}
+    normal = {"created": False, "rows": 2, "inserted": 0, "updated": 0, "deleted": 0}
+    result = {
+        "job": "climate",
+        "source_rows": 1234,
+        "tables": {
+            "station_month": month | {"snapshot_id": 123},
+            "station_normal": normal | {"snapshot_id": None},
+        },
+    }
+    fake_run.stdout = "RESULT " + json.dumps(result) + "\n"
+    assert spark_runtime.main(["climate"]) == 0
+    assert "spark.sql.catalog.lake.warehouse=lakehouse_climate" in fake_run.calls[-1].args[0]
+    assert capsys.readouterr().out.splitlines() == [
+        "Source: 1,234 rows in raw.ghcn_daily (its current snapshot's total-records)",
+        "station_month: 4 rows; 4 inserted, 0 updated, 0 deleted; created in snapshot 123",
+        "station_normal: 2 rows; 0 inserted, 0 updated, 0 deleted; nothing to write",
+    ]

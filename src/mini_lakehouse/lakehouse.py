@@ -25,10 +25,7 @@ def connect(settings: Settings) -> duckdb.DuckDBPyConnection:
     con.execute(f"SET temp_directory = '{REPO_ROOT / '.tmp'}'")
     con.execute("INSTALL httpfs; LOAD httpfs; INSTALL iceberg; LOAD iceberg;")
     try:
-        con.execute(
-            f"ATTACH '{settings.warehouse}' AS {CATALOG} "
-            f"(TYPE iceberg, URI '{settings.catalog_uri}', AUTHORIZATION_TYPE 'none')"
-        )
+        attach(con, settings.warehouse, CATALOG, settings)
     except duckdb.Error as exc:
         con.close()
         # Only "nothing is listening" means the services are down; other failures
@@ -40,6 +37,15 @@ def connect(settings: Settings) -> duckdb.DuckDBPyConnection:
             f"Are the services running? Try `make up`. ({exc})"
         ) from exc
     return con
+
+
+def attach(con: duckdb.DuckDBPyConnection, warehouse: str, name: str, settings: Settings) -> None:
+    """Attach `warehouse` as the catalog `name`, with no storage settings: the catalog vends
+    short-lived credentials for each table."""
+    con.execute(
+        f"ATTACH '{warehouse}' AS {name} "
+        f"(TYPE iceberg, URI '{settings.catalog_uri}', AUTHORIZATION_TYPE 'none')"
+    )
 
 
 @contextmanager

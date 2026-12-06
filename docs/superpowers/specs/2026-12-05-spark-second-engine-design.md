@@ -889,3 +889,42 @@ was found, how, and the task of the plan.
   milliseconds; the audit then compares the same numbers. The job prints its result before the
   check of section 12, so a run that fails it still leaves the whole report in the runner's
   error.
+- **Two catalogs, one read and one written** (Task 9): run. The climate job reads
+  `source.raw.ghcn_daily` and writes `lake.climate.*` in one session, `source` with the
+  read-only settings (`tests/integration/test_spark_climate.py`).
+- **A `MERGE` that deletes rows that are gone** (Task 9): run, in the flagged form, so no second
+  statement. The change set marks a gone key with `_gone`, and `WHEN MATCHED AND s._gone THEN
+  DELETE` deletes it in the same `MERGE` that updates and inserts. After the fixture's changed
+  year, `station_month` got 0 rows inserted, 1 updated and 1 deleted, and DuckDB found no
+  station-month that differs from `fct_station_month`
+  (`test_a_changed_year_is_followed_row_by_row`).
+  The `MERGE` is copy-on-write, Iceberg's default (`write.merge.mode`): in a probe it rewrote one
+  data file and wrote no delete file. Read: Iceberg 1.12.0's `spark-writes.md` gives the clauses
+  the job uses. It also gives `WHEN NOT MATCHED BY SOURCE`, which the job does not use: it needs
+  the change set anyway, to count it and to skip an empty one.
+- **An empty `MERGE`** (Task 9): run. It commits a snapshot. In a probe on the fixture, a `MERGE`
+  whose source was empty moved the table's main branch to a new snapshot (from 1 snapshot to 2),
+  through a temporary view and through `DataFrame.mergeInto` alike. So the job counts the change
+  set first and runs no `MERGE` when it is empty (`test_an_unchanged_rerun_writes_no_snapshot`).
+- **A `MERGE`'s source on Spark 4.1.4** (Task 9; adds to section 9.3): run. A temporary view of a
+  DataFrame that still reads an Iceberg table fails as the source: `[INTERNAL_ERROR] The Spark
+  SQL phase planning failed ...`, caused by `No plan for TableReference[...]
+  source.raw.ghcn_daily`. It failed with the DataFrame persisted, and with `spark.sql(..., s=df)`.
+  A view of a local checkpoint works (`localCheckpoint(eager=True, storageLevel=DISK_ONLY)`, a
+  signature of PySpark 4.0): its plan is the stored rows alone. So the job stores the change set
+  as such a checkpoint, on the container's disk, and the `MERGE` reads it through a view.
+- **One scan of RAW** (Task 9; adds to section 9.3): run. Unstored, the change set's plan read RAW
+  twice: two `BatchScan source.raw.ghcn_daily` and no `ReusedExchange`, because the read for the
+  gone keys is pruned to fewer columns than the read for the new rows. So the job stores the
+  months as a checkpoint too, before it compares them with the table.
+- **What `source_rows` counts** (Task 9): run. The snapshot summary's `total-records` counts every
+  row in the data files, also one that a position-delete file removes. After the fixture's
+  changed year, `raw.ghcn_daily` had `total-records` 14, `total-position-deletes` 3, and 11 rows.
+  The job reports `total-records`, as planned, and the docs say what it counts.
+- **The year transform** (Task 9): read. In PySpark 4.1.4, `pyspark.sql.functions.years` is
+  deprecated and warns (`FutureWarning`). The job uses `pyspark.sql.functions.partitioning.years`,
+  which that warning names.
+- **The cross-check's source** (Task 9): `make climate-check` reads the RAW of
+  `LAKEHOUSE_WAREHOUSE` (default `lakehouse`), the warehouse whose `fct_station_month` it compares
+  with, so both sides read the same RAW whatever the setting. It reads dbt's table without its
+  tombstones (`NOT _is_deleted`).

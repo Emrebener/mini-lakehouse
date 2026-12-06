@@ -1,8 +1,9 @@
 # Spark as a Second Engine: Design Spec
 
 - **Date:** 2026-12-05
-- **Status:** Design, approved by Emre on 2026-12-05; not built. Section 19 will list what changes
-  during the build.
+- **Status:** Approved by Emre on 2026-12-05; built on 2026-12-06, on the branch
+  `spark-second-engine`. The exercises (section 17) and the steps on `lakehouse` (section 15)
+  wait for him. Section 19 lists what changed during the build.
 - **Repo:** `~/Projeler/mini-lakehouse`
 - **Related:** [the first version's spec](2026-11-30-mini-lakehouse-design.md);
   [postponed work](../../postponed.md); [measurements](../../measurements.md). The throwaway
@@ -895,13 +896,16 @@ was found, how, and the task of the plan.
 - **A `MERGE` that deletes rows that are gone** (Task 9): run, in the flagged form, so no second
   statement. The change set marks a gone key with `_gone`, and `WHEN MATCHED AND s._gone THEN
   DELETE` deletes it in the same `MERGE` that updates and inserts. After the fixture's changed
-  year, `station_month` got 0 rows inserted, 1 updated and 1 deleted, and DuckDB found no
-  station-month that differs from `fct_station_month`
-  (`test_a_changed_year_is_followed_row_by_row`).
-  The `MERGE` is copy-on-write, Iceberg's default (`write.merge.mode`): in a probe it rewrote one
-  data file and wrote no delete file. Read: Iceberg 1.12.0's `spark-writes.md` gives the clauses
-  the job uses. It also gives `WHEN NOT MATCHED BY SOURCE`, which the job does not use: it needs
-  the change set anyway, to count it and to skip an empty one.
+  year, `station_month` got 1 row updated and 1 deleted, and DuckDB found no station-month that
+  differs from `fct_station_month`. The test now also deletes one row of `station_month` with
+  DuckDB beforehand, so the same `MERGE` inserts 1 too: it asserts 1 inserted, 1 updated and 1
+  deleted (`test_a_changed_year_is_followed_row_by_row`; the next entry).
+  The `MERGE` is copy-on-write, Iceberg 1.12.0's default for `write.merge.mode`, which the job
+  now sets on the tables it creates (below, "The tables' format and MERGE mode, pinned"). In a
+  probe it rewrote one data file and wrote no delete file. Read: Iceberg 1.12.0's
+  `spark-writes.md` gives the clauses the job uses. It also gives `WHEN NOT MATCHED BY SOURCE`,
+  which the job does not use: it needs the change set anyway, to count it and to skip an empty
+  one.
 - **A `MERGE` next to DuckDB's delete file** (Task 9): run. A row of `station_month` that DuckDB
   had deleted (a position-delete file in the 2024 partition) was missing when Spark read the
   table, so the next run inserted it again, in the `MERGE` that also updated one row and deleted
@@ -941,3 +945,44 @@ was found, how, and the task of the plan.
   `LAKEHOUSE_WAREHOUSE` (default `lakehouse`), the warehouse whose `fct_station_month` it compares
   with, so both sides read the same RAW whatever the setting. It reads dbt's table without its
   tombstones (`NOT _is_deleted`).
+- **The normals' rounding** (Task 8, ruling R8; adds to section 9.2): `station_normal` averages
+  each monthly figure as a decimal with 9 places (`exact` in `weather.py`), not as a double: a mean
+  of doubles depends on the order the rows arrive in, so an unchanged rerun would find rows to
+  rewrite. Over the full history, the normals differ from DuckDB's plain average of doubles by at
+  most 4.84e-10; relative to the value, 1,688 differ by more than 1e-9, all close to 0
+  ([measurements](../../measurements.md#sparks-tables-against-duckdbs)). `station_month` uses no
+  such rounding and equals DuckDB's result bit for bit in all 39,185,918 rows.
+- **The Spark tests' own CI job** (Task 10; settles section 6.10's open point and section 13's
+  "if the measured time comes near the 20-minute limit"): the Spark tests moved to a job of their
+  own, `spark`, before any run failed, chosen by the pytest marker `spark`. The job `integration`
+  runs `-m "integration and not spark"` and builds no image. Both keep the 20-minute timeout. On
+  GitHub, on 2026-12-06, the jobs took 27 s (`unit`), 4 min 59 s (`integration`) and 7 min 29 s
+  (`spark`) ([measurements](../../measurements.md#the-spark-image-the-test-suites-and-ci)).
+- **The memory defaults** (Task 11; section 7.3): kept as section 7.3 started them, a 3 GiB
+  container, a 1 GiB heap and 2 cores. Every run recorded in `docs/measurements.md` passed with
+  them, the climate job over the full history included (highest sample 2.036 GiB).
+- **Spark's working files** (Task 11; section 5's decision held): the climate job over the full
+  history wrote up to 57.9 GB of shuffle and checkpoint data into the container's writable layer,
+  on the host's disk, and the container's removal took it away. A rerun with nothing changed
+  wrote up to 56.6 GB. The docs ask for free disk before a run
+  ([measurements](../../measurements.md#the-climate-job-over-the-full-history)).
+- **The vacuum** (Task 11; section 6.7's "not run", section 6.10's "what a vacuum frees"): run.
+  `volume.vacuum` in `weed shell` needs the shell's lock: without `lock` it answers `error: need
+  to run "lock" first to continue`. The owner's vacuum of volumes 14 and 15 freed 1,259,175,535
+  bytes on disk. SeaweedFS also vacuumed volumes 15 and 16 by itself, 14 minutes after
+  `practice` was dropped, with nobody running a command. So its vacuum worker does work on its
+  own at least sometimes; whether always, and how soon, is not known
+  ([measurements](../../measurements.md#disk-space-the-vacuum)).
+- **The catalog's purge of a large folder** (Task 11; section 6.10): run. `purge_tables` dropped
+  `practice`'s 12 tables with purge in 4 s, and its folder went from 1,249,185,466 bytes to 0, so
+  section 14's fallback for a slow purge was not needed.
+- **The DuckDB run against section 9.5's expectation** (Task 11): DuckDB was faster, as expected,
+  but only one year at a time: 5 min 20 s against Spark's 1 h 20 min 18 s. In one statement for
+  all years, at 3 GB and 4 threads, it ran out of memory after 1 min 4 s. An attempt with 2
+  threads was stopped 2 seconds after its start, when the machine ran low on memory for another
+  reason, and is not measured. Spark was not tried with other settings. So the README says what
+  Spark is here for, and that it is not the faster tool for this job
+  ([measurements](../../measurements.md#the-same-job-in-duckdb)).
+- **The real-data cross-check** (Task 11; section 9.4): run once. `make climate-check` compared
+  1,342,863 station-months with `lakehouse`'s `fct_station_month`, and 0 differ
+  ([measurements](../../measurements.md#the-cross-check-against-dbt-on-real-data)).

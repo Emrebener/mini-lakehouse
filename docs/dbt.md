@@ -362,7 +362,10 @@ whole result into `<model>__dbt_tmp`, renames the live table to `<model>__dbt_ba
 new one into place, runs the post-hooks, and drops the backup (seen in `dbt_project/logs/dbt.log`;
 [measurements](measurements.md#dbt-build---full-refresh-on-the-test-fixture)). So:
 
-- the model's snapshot history starts again, and the old files stay in the store;
+- the model's snapshot history starts again. dbt drops the old table through DuckDB 2.0.1, which
+  asks the catalog for no purge, so the old table's folder stays in the store until
+  `make reclaim ARGS=--apply` ([operations.md](operations.md#reclaiming-dead-folders); reasoning
+  from DuckDB's drop, not checked after a full refresh);
 - a partitioned model's new file is in partition spec 0 again, so the next `make compact` rewrites
   that table once more (reasoning, [postponed](postponed.md#partitioning-dbt-tables-from-their-first-build));
 - a first build is a plain insert and fast, while merging is slow per row: that is why a full

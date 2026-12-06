@@ -479,7 +479,9 @@ DuckDB 2.0.1's rewrite has no partition filter (its parameters are `table_name`,
 round rewrites every partition that holds two files under 384 MiB: after a few days of changes,
 both years. The first rule (more than 5 reachable delete files, or 20 mergeable small files, in a
 table) would have been crossed within a week, so the weekly job would copy those 786,607,728
-bytes every week, about 41 GB a year that nothing frees.
+bytes every week, about 41 GB a year that nothing in the stack could free at the time. (Spark's
+snapshot expiry came later:
+[Maintenance on a practice warehouse](#maintenance-on-a-practice-warehouse).)
 
 The rule now judges each partition: its position-delete rows (`content` 1, `record_count`) at
 least 10% of its data rows, at least 100 delete files, or more than 100 small files to merge.
@@ -708,6 +710,16 @@ compared with `lakehouse`'s `marts.fct_station_month`.
   exactly and the three doubles within 1e-9 relative.
 - The Spark container's highest sample was 1.661 GiB. The table it wrote has 3 data files,
   11,693,241 bytes. `lakehouse_climate/` then held 389,620,453 bytes.
+
+### The dead folders of `lakehouse`: two dry runs
+
+Two read-only runs of the reclaim on 2026-12-06, the second at 15:23 UTC. Neither changed
+anything: without `--apply` the reclaim only reads the catalog and the filer.
+
+- **`make reclaim`** (the warehouse `lakehouse`): 11 dead folders, 1,165,213,657 bytes. That is
+  the size of the first, failed default load's dropped tables on 2026-12-02
+  ([The tables after the default load](#the-tables-after-the-default-load)).
+- **`make reclaim ARGS=--list-deleted`**: 120 folders of deleted warehouses, 98,125,044 bytes.
 
 ### The Spark image, the test suites and CI
 

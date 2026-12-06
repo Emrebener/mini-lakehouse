@@ -5,10 +5,11 @@ maintenance, looking inside, and what to do when something fails. How the parts 
 [architecture.md](architecture.md); measured times and sizes are in
 [measurements.md](measurements.md).
 
-Two warehouses exist on the measured machine: `lakehouse`, the main one (2024 to 2026, every
-layer), and `lakehouse_full` (the full history, RAW only). `lakehouse_full` is kept as the evidence
-for the full-history measurement: read it, don't write to it. Commands that write to `lakehouse`
-change what [measurements.md](measurements.md) describes.
+Three warehouses exist on the measured machine: `lakehouse`, the main one (2024 to 2026, every
+layer), `lakehouse_full` (the full history, RAW only), and `lakehouse_climate` (the climate job's
+tables). `lakehouse_full` is kept as the evidence for the full-history measurement: read it, don't
+write to it. Commands that write to `lakehouse` change what [measurements.md](measurements.md)
+describes.
 
 ## First-time setup
 
@@ -23,7 +24,11 @@ You need:
   to every client. Check with `getent hosts seaweedfs.localhost`; if it prints nothing, add
   `127.0.0.1 seaweedfs.localhost` to `/etc/hosts`.
 - Memory: the default build needs about 3 GiB for DuckDB next to about 2 GiB for SeaweedFS
-  ([measurements](measurements.md#memory)).
+  ([measurements](measurements.md#memory)). A Spark job's container is limited to
+  `LAKEHOUSE_SPARK_MEMORY` ([Settings](#settings)).
+- For the Spark jobs only: the Spark image, `make spark-image`. It starts from the official Spark
+  image, which the first build pulls. The climate job also needs free disk for Spark's working
+  files ([The climate job](#the-climate-job)).
 
 Then, from the repository:
 
@@ -32,6 +37,7 @@ make setup   # .env (once, kept afterwards), uv sync, libduckdb 2.0.1 and its dr
 make up      # Postgres, Lakekeeper, SeaweedFS; bootstraps the catalog; creates the warehouse lakehouse
 make load    # NOAA 2024 to the current year and the reference tables into RAW, then every dbt model
 make dev     # the Dagster UI on http://127.0.0.1:3000
+make spark-image   # optional: the Spark image, for make maintain, make climate and the Spark tests
 ```
 
 - **`make setup`** runs `scripts/setup_env.sh`, `uv sync` and `scripts/setup_driver.py`. The first
@@ -76,7 +82,11 @@ runs, and only once switched on in the UI:
   travel to those snapshots is given up for good. Like every schedule, it runs only while
   `make dev` is up and it is switched on. It needs Docker and the Spark image
   (`make spark-image`). The runner takes the writer lock. A compaction run still going at 04:00
-  finishes first: the run queue holds this one.
+  finishes first: the run queue holds this one. On `lakehouse` today the default retention would
+  free no data file ([README](../README.md#known-limitations)). The snapshot of `raw.ghcn_daily`
+  that [EXERCISES.md](../EXERCISES.md) exercise 1 reads, the last one before the stray loads'
+  `DELETE`, expires once the table has 5 newer ones, which the daily refresh adds, and it is
+  7 days old (reasoning from the rule).
 - **On 1 January**, restart `make dev`. The year partitions are fixed when the code location loads,
   so a `make dev` started in the old year keeps syncing only the last year it knows. The new year
   is skipped with a warning until NOAA publishes files for it.
@@ -208,8 +218,8 @@ files, <bytes> bytes; <n> orphan files removed`.
   (`LAKEHOUSE_READ_ONLY_WAREHOUSES`), expires the snapshots and removes the orphan files. Time
   travel to an expired snapshot is gone for good: `AT (VERSION => <id>)` then fails with "Could
   not find snapshot". On `lakehouse` this deletes files of the main warehouse: run it there only
-  when the owner asks (rule 9 in `CLAUDE.md`). The weekly schedule does the same once he switches
-  it on ([Daily operation](#daily-operation)).
+  when the owner asks (rule 9 in `CLAUDE.md`). The weekly schedule does the same once the owner
+  switches it on ([Daily operation](#daily-operation)).
 - **A one-off retention.** `--older-than <ISO time>` and `--keep <n>` replace the expiry cutoff
   and the count for one run, `--orphans-older-than <ISO time>` the orphan cutoff. A time without
   a zone is UTC. `--keep` is at least 1: Iceberg always keeps a table's current snapshot.
@@ -220,6 +230,9 @@ files, <bytes> bytes; <n> orphan files removed`.
   number of data and delete files than the audit predicted, and names each such table with both
   numbers. The deletions are done by then. The job prints its result line before the check, so
   the error (`SparkJobFailed`) still carries the whole result, the record of what was deleted.
+- **Measured** on a practice warehouse with the default years, with the largest possible effect:
+  [measurements](measurements.md#maintenance-on-a-practice-warehouse). On `lakehouse` it has not
+  been applied.
 
 ## Reclaiming dead folders
 
@@ -301,6 +314,34 @@ storage key, and reads the bucket only through SeaweedFS's shell (`fs.ls`, `fs.d
 
   Then run `--apply` again.
 
+## Disk space and the vacuum
+
+Expiry, orphan removal and the catalog's purge free logical bytes at once: `fs.du` of the folder
+falls. The disk bytes do not. SeaweedFS keeps objects in volume files of at most 1024 MB, and a
+delete only marks bytes in a volume as garbage. A volume file shrinks when the volume is vacuumed
+([measurements](measurements.md#disk-space-the-vacuum)).
+
+```bash
+echo "volume.list" | docker compose exec -T seaweedfs weed shell   # each volume: Size, DeletedByteCount
+docker compose exec -T seaweedfs du -sb /data                      # the disk bytes
+printf 'lock\nvolume.vacuum -collection lakehouse -volumeId 14,15\nunlock\n' | docker compose exec -T seaweedfs weed shell
+```
+
+- **The vacuum is the owner's to run** (Spark spec, section 5). The volumes hold every
+  warehouse's files, `lakehouse_full`'s included. Before and after, check `lakehouse_full`: its
+  row count (3,260,473,317) and its folder's size, `fs.du /buckets/lakehouse/lakehouse_full`
+  (10,005,962,245 bytes).
+- **It needs the shell's lock.** Without `lock`, `volume.vacuum` answers
+  `error: need to run "lock" first to continue` and does nothing. The `unlock` at the end
+  releases it.
+- **Which volumes:** the IDs above are those of the measured run. Take the ones whose
+  `DeletedByteCount` is a large share of their `Size` in `volume.list`. Without `-volumeId`,
+  `volume.vacuum` takes every volume whose garbage is above `-garbageThreshold`, 0.3 by default
+  (read in `volume.vacuum -h`; not run that way).
+- **SeaweedFS may vacuum by itself.** Once, 14 minutes after a large delete, its log showed
+  "Vacuum task completed successfully" with nobody running a command. Whether it always does,
+  and how soon, is not known.
+
 ## The climate job
 
 ```bash
@@ -330,6 +371,28 @@ container. Build the image first with `make spark-image`. How the job works:
   left alone ends with `nothing to write`.
 - **A rerun** writes only what changed since the last one, in one `MERGE` per table. With
   nothing changed it writes no snapshot.
+- **What it costs** over the full history, at the default settings: about 80 minutes (a rerun
+  with nothing changed takes as long), and up to 57.9 GB of Spark's working files on the host's disk
+  while it runs ([measurements](measurements.md#the-climate-job-over-the-full-history)). The
+  working files are in the container's writable layer and go with the container. Check the free
+  disk space before a run.
+- **A change to the tables' columns** in `spark/jobs/weather.py` does not reach existing tables:
+  the job creates a table only when it is missing, and afterwards compares its result with the
+  table column by column, by name. A new column there makes that comparison fail (reasoning from
+  `changes` in `weather.py`; not run). Drop both tables with purge, then run `make climate`
+  again, which builds them from scratch. In `env LAKEHOUSE_WAREHOUSE=lakehouse_climate uv run
+  python`, with no Spark job running:
+
+  ```python
+  from mini_lakehouse import catalog
+  from mini_lakehouse.settings import Settings
+
+  settings = Settings.from_env()
+  catalog.drop_table(settings, "climate", "station_month", purge=True)
+  catalog.drop_table(settings, "climate", "station_normal", purge=True)
+  ```
+
+  The same holds for `climate_check.station_month`.
 - **A source without RAW** stops the job before it writes anything: `Refused: there is no table
   source.raw.ghcn_daily to read. ...`.
 
@@ -540,10 +603,13 @@ echo "fs.ls /buckets/lakehouse" | docker compose exec -T seaweedfs weed shell   
 | `make backfill-all` prints "Not loading the full history into `lakehouse`, the main warehouse." | The main warehouse is refused by default | Use `WAREHOUSE=<second warehouse>`, or `ARGS=--into-main` if you mean it. |
 | `Binder Error: Table "<model>" does not have a column with name "<column>"` in a dbt build | A column was added to an incremental model | `uv run python -m mini_lakehouse.dbt_runtime build --full-refresh --select <model>+` ([dbt.md](dbt.md#adding-a-column-to-a-model)) |
 | `make up` fails, or the services are unhealthy | A service did not start | `docker compose ps` and `docker compose logs --tail 200 <service>`. `make down` then `make up` restarts them; the volumes stay. |
-| `SparkJobFailed: maintenance.py was killed at the container's memory limit of 3g (exit 137). Raise LAKEHOUSE_SPARK_MEMORY, ...` (not retried) | The Spark container reached its memory limit and the kernel killed it | Raise `LAKEHOUSE_SPARK_MEMORY`, or lower `LAKEHOUSE_SPARK_HEAP` or `LAKEHOUSE_SPARK_CORES` ([Settings](#settings)), and check the host's free memory. A table whose expiry had committed is correct; files it had not deleted yet are orphans, which a later run removes once they are old enough. |
+| `SparkJobFailed: <job>.py was killed at the container's memory limit of 3g (exit 137). Raise LAKEHOUSE_SPARK_MEMORY, ...` (not retried) | The Spark container reached its memory limit and the kernel killed it | Raise `LAKEHOUSE_SPARK_MEMORY`, or lower `LAKEHOUSE_SPARK_HEAP` or `LAKEHOUSE_SPARK_CORES` ([Settings](#settings)), check the host's free memory, and run again. What a killed run leaves behind is reasoning, never seen: Iceberg commits a table's expiry before it deletes the files, so a table whose expiry had committed is correct, and the files not yet deleted are orphans, which a later run removes once they are old enough. The climate job writes each table in one commit, so a killed run leaves each at its last snapshot. |
 | `Refused: the orphan cutoff <time> is less than 24 hours ago. ...` from `make maintain` | `--orphans-older-than`, or `LAKEHOUSE_ORPHAN_DAYS=0`, gave a cutoff less than 24 hours ago | Nothing was done. Give a cutoff at least a day ago: a file that a write still in progress has not committed yet would look like an orphan. |
 | `Refused: there is no table source.raw.ghcn_daily to read. ...` from `make climate` or `make climate-check` | The warehouse read as the source (`LAKEHOUSE_CLIMATE_SOURCE`; for the check, `LAKEHOUSE_WAREHOUSE`) has no `raw.ghcn_daily` | Nothing was written. Check the setting, and that the warehouse is loaded. |
-| `make climate-check` prints `<n> station-months compared, <n> differ` with a non-zero count, and exits 1 | Spark's monthly figures and dbt's `fct_station_month` disagree on the same RAW | A finding, not a flake. Compare the two tables row by row in DuckDB: attach `lakehouse_climate` next to `lake` with `lakehouse.attach`, and look for the station-months that `climate_check.compare_station_months` counts. |
+| `make climate-check` prints `<n> station-months compared, <n> differ` with a non-zero count, and exits 1 | Spark's months come from RAW as it is now, and dbt's `fct_station_month` from RAW as of the last dbt build. So the check also fails when the marts lag RAW: a sync committed after the last successful dbt build. Otherwise the two engines' rules disagree. | First make sure dbt is up to date: in the Dagster UI, or with the watermark query in [Looking inside the lakehouse](#looking-inside-the-lakehouse), see whether a sync committed after the last successful build. If so, build dbt and run the check again. On `lakehouse` that is a write, for the owner to decide. If it still fails, compare the two tables row by row in DuckDB: attach `lakehouse_climate` next to `lake` with `lakehouse.attach`, and look for the station-months that `climate_check.compare_station_months` counts. |
+| `make climate` or `make climate-check` fails with `SparkJobFailed` and an error from Iceberg's REST catalog client, not with a `Refused:` message of the project's own | The warehouse it writes to (`LAKEHOUSE_CLIMATE_WAREHOUSE`, default `lakehouse_climate`) does not exist. The catalog answers 404, `NoSuchWarehouseException`, for an unknown warehouse. | `make warehouse NAME=lakehouse_climate`, then run again. Nothing was written: the job's first statement on that warehouse creates the namespace (reasoning from the job's order; the error's text through Spark was not recorded). |
+| `make climate` fails in the comparison of its result with a table, after a change to the columns in `spark/jobs/weather.py` | The existing tables keep their old columns | Drop them with purge and run again ([The climate job](#the-climate-job)). Reasoning, not run. |
+| `UnsupportedFileSystemException: No FileSystem for scheme "s3"` from `remove_orphan_files`, in a Spark job of your own | The procedure's default listing of a table's folder finds no file system for `s3://` in this image | Pass `prefix_listing => true`, as `spark/jobs/maintenance.py` does: the procedure then lists the folder through the table's own file access (Spark spec, section [6.5](superpowers/specs/2026-12-05-spark-second-engine-design.md#65-orphan-files), run in the spike). |
 | `The audit's prediction differs from what expiry deleted: <table>: predicted <n>, deleted <n> data and <n> delete files` | Iceberg expired another set of snapshots or files than the audit assumed, for example after a rollback left a history that is not a single line (reasoning: never seen) | The snapshots are expired and the files deleted, and the tables stay readable: Iceberg deletes only files that no kept snapshot references. Keep the message, the record of the run, and look for the cause before the next `--apply`. |
 
 Duplicated live keys in one year of `raw.ghcn_daily`:
@@ -556,7 +622,9 @@ group by all
 having count(*) > 1
 ```
 
-Not covered because never seen: a run that outlives its one-hour storage credentials
+Runs that outlast their one-hour storage credentials: two runs of the climate job, about 80
+minutes each, had no storage error ([measurements](measurements.md#the-climate-job-over-the-full-history)).
+Not covered because never seen: a DuckDB run that outlasts them
 ([postponed](postponed.md#runs-that-outlast-their-storage-credentials)).
 
 ## Storage
@@ -568,6 +636,8 @@ all their files until they are reclaimed ([Reclaiming dead folders](#reclaiming-
 each integration test session leaves the empty directories of a `test_<hex>/` folder in the
 bucket, and no file. The files that only old snapshots reference, and orphan files, stay until
 `make maintain ARGS=--apply` deletes them ([Snapshot expiry and orphan files](#snapshot-expiry-and-orphan-files)).
+Whatever is deleted, the disk space comes back only when SeaweedFS vacuums the volume
+([Disk space and the vacuum](#disk-space-and-the-vacuum)).
 
 **Safe to delete** on the host:
 
@@ -576,6 +646,10 @@ bucket, and no file. The files that only old snapshots reference, and orphan fil
 | `dbt_project/target/`, `dbt_project/logs/` | dbt's compiled project and logs | The next `dg` command, test session or `dbt_runtime parse` writes the manifest again |
 | `.drivers/` | The DuckDB library and its manifest | dbt runs stop with `DriverMismatch` until `make setup` downloads it again |
 | `.dagster_home/` except `dagster.yaml`, and `.dagster_homes/` | Dagster's instances: run history, partition status, and which schedules and sensors are switched on | All of that is gone; the data in the lakehouse is not |
+| The Docker image `mini-lakehouse-spark` | The Spark image | Spark jobs stop with a message that names `make spark-image` until it is built again |
+
+Spark's working files are in the job container's writable layer: on the host's disk, in Docker's
+storage, not in the repository. They go with the container.
 
 **`.tmp/` only in part.** It is DuckDB's spill folder (`lakehouse.connect`), and DuckDB's spill
 files there are safe to delete while no pipeline process runs. It also holds local working files

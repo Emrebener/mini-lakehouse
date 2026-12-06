@@ -36,7 +36,8 @@ build it: the DuckDB pipeline works without it. The Dockerfile:
 - downloads Iceberg 1.12.0's `iceberg-spark-runtime-4.1_2.13` and `iceberg-aws-bundle` from Maven
   Central into `/opt/spark/jars/`, and stops unless each jar matches the SHA-256 written next to
   it (the value of Maven Central's `.sha256` file). No job downloads anything;
-- installs `pytest==9.2.0`, the version in `uv.lock`, for the in-image tests;
+- installs `pytest==9.2.0` for the in-image tests. It is pinned in the Dockerfile on its own: it
+  matched `uv.lock` when the image was written, and nothing keeps the two in step;
 - sets `PYTHONPATH` to Spark's own PySpark, so plain `python3` can import it;
 - runs as the user `spark` (uid 185), not as root.
 
@@ -54,10 +55,12 @@ The Compose service `spark` runs the image:
 - It gets no variable from `.env` and publishes no port.
 
 A job runs only through the runner: `spark/jobs/session.py` stops a job that was started
-without `LAKEHOUSE_SPARK_RUNTIME`, which only the runner sets. A job prints its result last, as
-`RESULT ` and one line of JSON. spark-submit prints everything the Python job writes, its
-traceback and exit message included, on its own stdout; Spark's log goes to stderr. So a failed
-job's `SparkJobFailed` ends with the last 40 lines of each, the job's own last.
+without `LAKEHOUSE_SPARK_RUNTIME`, which only the runner sets. A job prints its result once, as
+`RESULT ` and one line of JSON: at the end, or, in the maintenance job, just before a final check
+that may fail the job. spark-submit prints everything the Python job writes, its traceback and
+exit message included, on its own stdout; Spark's log goes to stderr. So a failed job's
+`SparkJobFailed` ends with the last 40 lines of each, the job's own last, and a maintenance run
+that fails its check still carries its result.
 
 ## Code layout
 
@@ -81,6 +84,17 @@ job's `SparkJobFailed` ends with the last 40 lines of each, the job's own last.
 | `definitions.py` | The Dagster code location: loads `defs/` |
 | `defs/` | `ingestion.py`, `dbt.py`, `automation.py`, `maintenance.py`, `resources.py` ([architecture.md](architecture.md#dagster)) |
 
+| File (`spark/`) | What it holds |
+|---|---|
+| `Dockerfile` | The image: the official Spark image, Iceberg's two jars with their SHA-256 values, and pytest ([The Spark image](#the-spark-image)) |
+| `jobs/session.py` | What every job shares: `require_runtime` (the runner check), `build_session`, `emit_result` (the `RESULT ` line) |
+| `jobs/maintenance.py` | The maintenance job: the audit, Iceberg's `expire_snapshots` and `remove_orphan_files`, and `remove_recent_orphans` through Iceberg's Action API ([architecture.md](architecture.md#snapshot-expiry-and-orphan-files)) |
+| `jobs/audit.py` | The audit's pure functions: `snapshots_to_expire`, `files_only_expired` |
+| `jobs/climate.py` | The climate job: reads RAW through the catalog `source`, creates or merges its tables through `lake` ([architecture.md](architecture.md#the-climate-job)) |
+| `jobs/weather.py` | The climate job's rules as pure functions: `valid_observations`, `station_days`, `station_months`, `station_normals`, `changes` |
+| `jobs/ping.py` | A smoke job that counts the rows of the tables it is given; the integration tests' `spark_job` runs it |
+| `tests/` | The in-image tests of the pure functions and of the jobs' guards ([The in-image tests](#the-in-image-tests)) |
+
 ## Tests
 
 | Suite | Command | Needs | Marker |
@@ -96,7 +110,8 @@ uv run pytest tests/unit/test_changes.py
 uv run pytest tests/integration/test_sync.py::test_unchanged_source_writes_nothing -m integration
 ```
 
-The current counts and times are in [measurements](measurements.md#the-test-suites).
+The current counts and times are in
+[measurements](measurements.md#the-spark-image-the-test-suites-and-ci).
 
 The marker `spark` splits the integration tests in two. It is on the three modules that run Spark
 jobs: `test_spark_session.py`, `test_spark_maintenance.py` and `test_spark_climate.py`.
@@ -163,13 +178,14 @@ only TAVG, so no row), 4 in `fct_station_month` and 5 in `dim_station`.
 - The session fixture `test_settings` creates a warehouse `test_<8 hex>` with `create_warehouse`,
   which runs `scripts/lakekeeper_setup.sh <name>` on the host against `http://127.0.0.1:8181`, with
   the key pair read from `.env`. Its settings use that warehouse, also as the climate job's source
-  and target, `max_delete_share=1.0` and a lock file of their own in a temporary folder. At the end of the session `purge_tables` drops every
-  view, every table with purge and every namespace through the catalog, and waits until those
-  tables' folders are empty. Then `reclaim(settings, apply=True)` frees the folders of tables
-  that tests dropped with DuckDB, whose `DROP TABLE` asks for no purge
-  ([operations.md](operations.md#reclaiming-dead-folders)). Then `delete_warehouse` deletes the
-  warehouse: Lakekeeper refuses until it has finished every purge, so it tries again each second.
-  No file stays in the bucket. Empty folders can stay in the filer.
+  and target, `max_delete_share=1.0` and a lock file of their own in a temporary folder. At the
+  end of the session `purge_tables` drops every view, every table with purge and every namespace
+  through the catalog, and waits until those tables' folders are empty. Then
+  `reclaim(settings, apply=True)` frees the folders of tables that tests dropped with DuckDB,
+  whose `DROP TABLE` asks for no purge ([operations.md](operations.md#reclaiming-dead-folders)).
+  Then `delete_warehouse` deletes the warehouse: Lakekeeper refuses until it has finished every
+  purge, so it tries again each second. No file stays in the bucket. Empty folders can stay in
+  the filer.
 - `test_reclaim.py` makes warehouses of its own (`own_settings`, `throwaway_settings`) where a
   test must see no dead folder of another test.
 - The `lake` fixture drops every table with purge first (`purge_tables` without waiting), so each
@@ -181,9 +197,9 @@ only TAVG, so no row), 4 in `fct_station_month` and 5 in `dim_station`.
   `wait_until(condition, timeout)` and `reset_lake(con)` (drops everything with DuckDB, so the
   files stay). `vended_connection(con, table)` opens a second DuckDB connection with the
   credentials the catalog vends for one table, and `table_files(con, table)` lists every object
-  in that table's folder with it, as `s3://` URIs, so a file no metadata references counts too. `management(path, method, body)` for Lakekeeper's management API and
-  `warehouse_id(name)` come from `mini_lakehouse.catalog` and can be imported from the conftest
-  too.
+  in that table's folder with it, as `s3://` URIs, so a file no metadata references counts too.
+  `management(path, method, body)` for Lakekeeper's management API and `warehouse_id(name)` come
+  from `mini_lakehouse.catalog` and can be imported from the conftest too.
 - The fixture `spark_job` runs a job through `run_spark` against the test warehouse and returns
   its result: `spark_job("ping.py", "lake.raw.ghcn_daily")`. It takes `writes`, `catalogs`
   (default `{"lake": <the test warehouse>}`) and `read_only`. Each call starts a container and
@@ -229,8 +245,11 @@ runner of its own:
   `make test-spark` and `uv run pytest -m "integration and spark"`. It ends as `integration`
   does: the Compose logs on failure, `make down` always.
 
-The Spark tests have a job of their own so that each job stays within its 20 minutes (spec
-section 13). Locally, `make test-integration` still runs every integration test.
+The Spark tests have a job of their own so that each job stays within its 20 minutes (Spark
+spec, section
+[13](superpowers/specs/2026-12-05-spark-second-engine-design.md#13-testing-and-ci)). Locally,
+`make test-integration` still runs every integration test. The jobs' times on GitHub:
+[measurements](measurements.md#the-spark-image-the-test-suites-and-ci).
 
 `seaweedfs.localhost` resolves on GitHub's runners with no hosts entry (spec section 17).
 
@@ -246,8 +265,9 @@ Line length is 100. `docs/` is excluded (`extend-exclude` in `pyproject.toml`).
 
 ## Recipes
 
-Every recipe ends the same way: `make lint`, `make test`, `make test-integration`, and the docs
-that describe what changed ([CLAUDE.md](../CLAUDE.md), "Keeping the docs true").
+Every recipe ends the same way: `make lint`, `make test`, `make test-integration` (and
+`make test-spark` after a change in `spark/`), and the docs that describe what changed
+([CLAUDE.md](../CLAUDE.md), "Keeping the docs true").
 
 While developing, remember that every command defaults to the main warehouse. Build and sync in
 the integration tests' warehouse, or in a practice warehouse as in
@@ -406,6 +426,30 @@ and `backfill.py` use, and how `dbt_project.py` decides to parse (`DAGSTER_IS_DE
   data folder from an older one without an upgrade or a dump and restore (Postgres's rule; not
   tried here).
 - **curl:** runs only `scripts/lakekeeper_setup.sh`.
+
+**Spark and Iceberg** (`spark/Dockerfile`; hard rule 14 in [CLAUDE.md](../CLAUDE.md)):
+
+1. **Pick a pair that exists.** Maven Central has `iceberg-spark-runtime-<Spark minor>_<Scala>`
+   for some Spark versions only. The newest Spark image had no Iceberg runtime when 4.1.4 was
+   chosen (Spark spec, section
+   [6.1](superpowers/specs/2026-12-05-spark-second-engine-design.md#61-versions)).
+2. **Change together** in `spark/Dockerfile`: the `FROM` tag, both jar names and URLs, and both
+   SHA-256 values, each taken from the `.sha256` file Maven Central publishes next to the jar. A
+   jar that does not match its value stops the build.
+3. **The image's Python and py4j.** The jobs and the in-image tests are written for the image's
+   Python 3.10. The `PYTHONPATH` line names the py4j zip under `/opt/spark/python/lib/`, whose
+   name carries its version: check it in the new image.
+4. **Re-check what the jobs rely on**, in the new versions' docs or source (rule 13): the
+   procedures `expire_snapshots` and `remove_orphan_files` with `prefix_listing`, and their output
+   columns; the Action API that `remove_recent_orphans` calls; `VERSION AS OF` on the `files`
+   metadata table; the table properties the climate job sets (`format-version`,
+   `write.merge.mode`); `DataFrame.localCheckpoint(eager, storageLevel)` and
+   `pyspark.sql.functions.partitioning.years`. Spark spec, section
+   [19](superpowers/specs/2026-12-05-spark-second-engine-design.md#19-changes-during-the-build),
+   says why each is used.
+5. **Run** `make spark-image`, `make test-spark` and
+   `uv run pytest -m "integration and spark"`. The integration tests check that DuckDB still reads
+   every table after Spark's maintenance, and reads Spark's tables.
 
 Then update the version lists in [CLAUDE.md](../CLAUDE.md) and the README, and record new
 measurements in [measurements.md](measurements.md) if numbers change.

@@ -6,7 +6,8 @@ as `lakekeeper`. Spark gets no storage key: it asks the catalog for vended, per-
 credentials, as DuckDB does. A job that writes holds the writer lock, and is refused when it
 would write to a warehouse on the read-only list. Each job refuses to start without
 SPARK_ENV_MARKER, which only this runner sets, so it cannot be started around the lock by accident.
-A job prints its result last, as one line: RESULT_PREFIX and a JSON object.
+A job prints its result once, as one line: RESULT_PREFIX and a JSON object. It prints it at the
+end, or just before a final check that may fail the job, so a failed job's output still holds it.
 
     python -m mini_lakehouse.spark_runtime maintain [--apply] [--older-than ISO_TIME] [--keep N]
         [--orphans-older-than ISO_TIME] [--tables NS.TABLE[,NS.TABLE...]]

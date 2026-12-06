@@ -3,8 +3,10 @@
 How the lakehouse works: its parts, who may touch storage, the tables, how a change moves from
 NOAA to a mart, and the rules that keep it consistent. For the reasons behind each choice, follow
 the links to the [design spec](superpowers/specs/2026-11-30-mini-lakehouse-design.md); its section
-17 lists every change made during the build, with ruling numbers (R11, R20, ...). Measured numbers
-are in [measurements.md](measurements.md) only.
+17 lists every change made during the build, with ruling numbers (R11, R20, ...). Spark came
+later, with [a spec of its own](superpowers/specs/2026-12-05-spark-second-engine-design.md) ("the
+Spark spec" below), whose section 19 lists what changed while it was built. Measured numbers are
+in [measurements.md](measurements.md) only.
 
 ## Components
 
@@ -16,22 +18,30 @@ flowchart LR
         dagster["Dagster<br/>make dev, dg launch"]
         sync["Python sync<br/>DuckDB 2.0.1"]
         dbt["dbt-oss 2.0.11<br/>DuckDB 2.0.1 through<br/>an ADBC driver manifest"]
+        runner["spark_runtime<br/>make maintain, make climate"]
+        reclaim["reclaim<br/>make reclaim"]
     end
     subgraph compose["Docker Compose"]
         lk["Lakekeeper 0.15.1<br/>Iceberg REST catalog"]
         pg[("Postgres 17")]
         sw[("SeaweedFS 4.36<br/>S3 and STS<br/>bucket lakehouse")]
+        spark["spark: one container per job<br/>Spark 4.1.4, Iceberg 1.12.0"]
     end
     noaa -- "anonymous reads" --> sync
     csv --> sync
     dagster --> sync
     dagster --> dbt
+    dagster --> runner
+    runner -- "docker compose run" --> spark
     sync -- "Iceberg REST" --> lk
     dbt -- "Iceberg REST" --> lk
+    spark -- "Iceberg REST" --> lk
+    reclaim -- "register,<br/>drop with purge" --> lk
     lk --> pg
-    lk -- "STS requests,<br/>metadata files" --> sw
+    lk -- "STS requests, metadata files,<br/>purges of dropped tables" --> sw
     sync -- "S3 with vended credentials" --> sw
     dbt -- "S3 with vended credentials" --> sw
+    spark -- "S3 with vended credentials" --> sw
 ```
 
 The services run in Docker Compose (`compose.yaml`, project name `mini-lakehouse`). The pipeline
@@ -44,11 +54,15 @@ runs on the host, in the `uv` environment.
 | `lakekeeper` | `quay.io/lakekeeper/catalog:v0.15.1` | `serve`: the Iceberg REST catalog at `/catalog`, the management API at `/management/v1` | `127.0.0.1:8181`, `[::1]:8181` | |
 | `seaweedfs` | `chrislusf/seaweedfs:4.36` | `weed mini`: S3 and STS on port 8333, creates the bucket `lakehouse`. Its own Iceberg catalog is off (`-s3.port.iceberg=0`). Network alias `seaweedfs.localhost`. | `127.0.0.1:8333`, `[::1]:8333` | `seaweed-data` |
 | `lakekeeper-setup` | `curlimages/curl:8.11.1` | One-shot: `scripts/lakekeeper_setup.sh [NAME]` bootstraps the catalog and creates a warehouse. It looks before it acts, so it is safe to run again. | | |
+| `spark` | `mini-lakehouse-spark`, built from `spark/Dockerfile` (`make spark-image`) | One container per Spark job, started by `spark_runtime` with `docker compose run --rm`. Behind the profile `spark`, so `make up` never starts it. Memory limited to `LAKEHOUSE_SPARK_MEMORY`, with no swap. Mounts `spark/` read-only and gets no variable from `.env` ([development.md](development.md#the-spark-image)). | not published | none |
 
 On the host:
 
-- **`src/mini_lakehouse/`**: the sync, the Dagster definitions, compaction and the dbt runner.
+- **`src/mini_lakehouse/`**: the sync, the Dagster definitions, compaction, the dbt runner, the
+  Spark runner and the reclaim.
 - **`dbt_project/`**: the dbt project ([dbt.md](dbt.md)).
+- **`spark/`**: the Spark image's Dockerfile, the job scripts and their in-image tests. The jobs
+  run in the container, not on the host.
 - **`.drivers/`** (git-ignored): DuckDB's official `libduckdb.so` 2.0.1 and the ADBC driver
   manifest that makes dbt load it ([One DuckDB version](#one-duckdb-version)).
 - **`.lakehouse.lock`** (git-ignored): the writer lock ([One writer at a time](#one-writer-at-a-time)).
@@ -92,13 +106,23 @@ Only Lakekeeper holds a long-lived storage key. No engine is given one.
 - **Engines attach with no storage settings.** The sync attaches with
   `ATTACH '<warehouse>' AS lake (TYPE iceberg, URI '<catalog URI>', AUTHORIZATION_TYPE 'none')`
   (`lakehouse.connect`). dbt attaches through `dbt_project/catalogs.yml`
-  (`authorization_type: NONE`, `access_delegation_mode: VENDED_CREDENTIALS`).
+  (`authorization_type: NONE`, `access_delegation_mode: VENDED_CREDENTIALS`). Spark, the third
+  client, gets the catalog's address, the warehouse and the header
+  `X-Iceberg-Access-Delegation: vended-credentials`, and no storage setting
+  (`spark_runtime.catalog_conf`; `tests/unit/test_spark_runtime.py::test_no_storage_key_anywhere_in_the_command`,
+  `tests/integration/test_spark_session.py::test_spark_reads_what_duckdb_wrote_with_no_storage_key`).
+  Inside Compose it reaches the catalog as `lakekeeper:8181`.
 - **Vended credentials.** When an engine loads a table, Lakekeeper asks SeaweedFS's STS for
   temporary credentials and returns them with the table. They cover that table's folder only:
   `tests/integration/test_lakehouse.py::test_credentials_are_scoped_to_one_table`. A token is
   valid for one hour from when it is issued (`tokenDuration: 1h` in `compose.yaml`), and the
   catalog reuses tokens, so a load can get one with much less time left
-  ([measurements](measurements.md#vended-credentials)).
+  ([measurements](measurements.md#vended-credentials)). Iceberg in Spark refreshes them from the
+  endpoint the catalog names (Spark spec, section
+  [6.8](superpowers/specs/2026-12-05-spark-second-engine-design.md#68-credentials-that-expire-running-cost-and-the-batch-job)).
+  Both runs of the climate job outlasted their credentials with no storage error
+  ([measurements](measurements.md#the-climate-job-over-the-full-history)). No DuckDB run has
+  outlasted them ([postponed](postponed.md#runs-that-outlast-their-storage-credentials)).
 - **The endpoint name.** The catalog tells clients to use `http://seaweedfs.localhost:8333`. Inside
   Compose that is the network alias; on the host, `*.localhost` must resolve to loopback, where
   port 8333 is published.
@@ -475,19 +499,35 @@ again from `iceberg_files`, so the report says what is left, not what the rewrit
 `compact`, `compact_all` and `needs_compaction` take a `Thresholds`; without one they read the
 thresholds from the environment.
 
-**What grows, and what frees it.** Nothing that DuckDB or dbt does here deletes a file:
+### What grows, and what frees it
 
-- every commit adds metadata files, and every write adds data or delete files;
-- compaction and `--full-refresh` leave the files they replace;
-- DuckDB's `DROP TABLE` leaves all the table's files in the bucket, and deleting a warehouse
-  leaves all of its;
-- DuckDB 2.0.1's `iceberg_expire_snapshots` removes snapshots from the metadata and deletes no
-  file.
+Nothing that DuckDB or dbt does here deletes a file. Two things do: Spark's maintenance
+([below](#snapshot-expiry-and-orphan-files)) and the catalog.
 
-Two things delete files: Spark's maintenance, below, and the catalog, which deletes the folder
-of a table dropped with purge ([operations.md](operations.md#reclaiming-dead-folders)) and,
-by Lakekeeper's docs, a table's oldest metadata file once it has more than 100.
-What each of these cost on real data: [measurements](measurements.md#compaction-make-compact).
+| What grows | What adds to it | What frees it |
+|---|---|---|
+| Data and delete files that only old snapshots reference, and those snapshots' manifests | Compaction, which writes new data files with the deletes applied; the climate job's copy-on-write `MERGE`, which rewrites each data file that holds a changed row | Spark's expiry, once those snapshots are past the retention (`make maintain ARGS=--apply`, or `weekly_spark_maintenance`) |
+| Orphan files: files in a table's folder that no metadata references | DuckDB 2.0.1's `iceberg_expire_snapshots`, which removes snapshots from the metadata and deletes no file; a write that fails before its commit | Spark's orphan removal, once they are `LAKEHOUSE_ORPHAN_DAYS` old |
+| The folder of a dropped table, with every file in it | DuckDB's `DROP TABLE`, which asks the catalog for no purge, and so, by reasoning, dbt's `--full-refresh`, which drops the old table through DuckDB | The catalog, when the drop asks for a purge. `make reclaim ARGS=--apply` registers such a folder's newest metadata file as a table and drops it with purge ([operations.md](operations.md#reclaiming-dead-folders)). |
+| The folder of a deleted warehouse | Deleting a warehouse after DuckDB dropped its tables | The same, in a warehouse of that name made for the purpose: `make reclaim ARGS="--deleted-warehouse NAME --apply"` |
+| Metadata files | Every commit, one each | The catalog deletes a table's oldest once it has more than 100 (read in Lakekeeper's docs, not seen here) |
+| Disk space in SeaweedFS's volume files | Every write | A vacuum of the volume, after the deletes above ([operations.md](operations.md#disk-space-and-the-vacuum)) |
+
+- **DuckDB's drop asks for no purge.** A table dropped with DuckDB keeps its folder, and one
+  dropped through the catalog with purge is emptied
+  (`tests/integration/test_reclaim.py::test_duckdbs_drop_asks_for_no_purge_and_the_catalogs_does`).
+  In the spike, the catalog's audit log recorded `"purge":false` for DuckDB 2.0.1's drop (Spark
+  spec, section
+  [6.6](superpowers/specs/2026-12-05-spark-second-engine-design.md#66-dropped-tables-and-the-catalogs-purge)).
+- **Logical bytes and disk bytes.** A delete takes the files out of the bucket at once, so the
+  folder's size in the filer falls. The volume files on disk keep their size until SeaweedFS
+  vacuums them. On a practice warehouse, maintenance freed exactly the files its audit predicted,
+  and the disk bytes fell only after a vacuum
+  ([measurements](measurements.md#maintenance-on-a-practice-warehouse)).
+- **The cost of compaction** on real data:
+  [measurements](measurements.md#compaction-make-compact). With the retention's defaults, a
+  round's copy is freed once the older snapshots are 7 days old and the table has 5 newer ones
+  (reasoning from the rule).
 
 ## Snapshot expiry and orphan files
 
@@ -519,7 +559,9 @@ What each of these cost on real data: [measurements](measurements.md#compaction-
    ever differ.
 
 Both procedures use the table's vended credentials, like every other client
-([Access model](#access-model)): Spark holds no storage key.
+([Access model](#access-model)): Spark holds no storage key. On a practice warehouse with the
+default years, expiry deleted exactly the files the audit predicted, and DuckDB then read every
+table ([measurements](measurements.md#maintenance-on-a-practice-warehouse)).
 
 **Retention.** A snapshot may expire once it is `LAKEHOUSE_EXPIRE_DAYS` old (default 7), and a
 table always keeps its newest `LAKEHOUSE_EXPIRE_KEEP` (default 5). An orphan is removed once it
@@ -551,6 +593,10 @@ the read-only list; the source may be on it.
 - **The rules are dbt's,** written once more in PySpark in `spark/jobs/weather.py`: which
   observations count, a station-day, a station-month. The sums run on exact decimals, so a rerun
   gets the same doubles whatever order the rows arrive in.
+- **The normals are rounded on purpose.** Each monthly figure is cast to a decimal with 9 places
+  before it is summed (`exact` in `weather.py`), so the mean too is the same in any order, and an
+  unchanged rerun writes nothing. A normal therefore differs from a plain average of the doubles
+  in its last digits ([measurements](measurements.md#sparks-tables-against-duckdbs)).
 - **One scan of RAW.** The months are computed once and stored on the container's disk, as a
   local checkpoint. `station_normal` is computed from `station_month` as just written.
 - **Only what changed is written.** The first run creates each table with the DataFrame writer.

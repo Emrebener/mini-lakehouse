@@ -2,9 +2,10 @@
 
 A job runs only under the host's runner, `python -m mini_lakehouse.spark_runtime`. The runner
 takes the writer lock for a job that writes, builds the catalog settings, and sets
-SPARK_ENV_MARKER in the container. The job prints its result last, as RESULT_PREFIX and one
-line of JSON, which the runner parses. The two names are the runner's own; this file runs on the
-image's Python 3.10 and cannot import the host package.
+SPARK_ENV_MARKER in the container. The job prints its result once, as RESULT_PREFIX and one
+line of JSON, which the runner parses: at the end, or just before a final check that may fail the
+job. The two names are the runner's own; this file runs on the image's Python 3.10 and cannot
+import the host package.
 """
 
 import json

@@ -12,11 +12,18 @@ the owner must be able to explain in an interview.
   writes only the rows that are new, changed or gone. Gone rows are marked, never removed.
 - **STAGING and MARTS:** dbt (`dbt-oss` 2.0.11, dbt v2, on DuckDB 2.0.1) builds them with
   incremental merges.
-- **Dagster** runs both. Storage is SeaweedFS (S3 and STS) and the catalog is Lakekeeper (Iceberg
-  REST, on Postgres), in Docker Compose. The pipeline runs on the host with `uv`.
+- **Spark** (4.1.4 with Iceberg 1.12.0, local mode, one container per job, started by
+  `src/mini_lakehouse/spark_runtime.py`) does table maintenance (snapshot expiry and orphan
+  files) and one batch job, the climate job, over the full history. It does not replace DuckDB
+  anywhere. `src/mini_lakehouse/reclaim.py` frees dropped tables' folders through the catalog's
+  purge, without Spark.
+- **Dagster** runs the sync, dbt and the weekly compaction and maintenance. Storage is SeaweedFS
+  (S3 and STS) and the catalog is Lakekeeper (Iceberg REST, on Postgres), in Docker Compose. The
+  pipeline runs on the host with `uv`.
 
-The owner's machine has two warehouses: `lakehouse`, the main one (2024 to 2026 as loaded on
-2026-12-02, every layer), and `lakehouse_full` (the full history, RAW only).
+The owner's machine has three warehouses: `lakehouse`, the main one (2024 to 2026 as loaded on
+2026-12-02, every layer), `lakehouse_full` (the full history, RAW only), and `lakehouse_climate`
+(the climate job's tables).
 
 ## Hard rules
 
@@ -132,7 +139,7 @@ targets use `.dagster_homes/<warehouse>` with a copy of the same `dagster.yaml`.
 | `Makefile`, `pyproject.toml`, `uv.lock` | Commands; pins, pytest markers, `addopts` and `testpaths`, ruff, `dg` settings |
 | `.github/workflows/ci.yml` | CI on every push, three jobs: `unit`, `integration` (without Spark) and `spark` (the image, the in-image and the Spark integration tests) |
 | `.dagster_home/dagster.yaml` | Dagster's instance config: one run at a time |
-| `docs/` | The guides below, measurements, postponed work, the design spec and the plan |
+| `docs/` | The guides below, measurements, postponed work, the two design specs and their plans |
 
 Git-ignored local state: `.env`, `.drivers/`, `.lakehouse.lock`, `.tmp/` (DuckDB's spill folder,
 and other local working files: [operations.md](docs/operations.md#storage)), `.dagster_home/*`
@@ -142,12 +149,13 @@ except `dagster.yaml`, `.dagster_homes/`, `dbt_project/target/` and `logs/`.
 
 | When you need to... | Read |
 |---|---|
-| Understand the system; change the sync, Dagster wiring, the lock, the access model or compaction | [docs/architecture.md](docs/architecture.md) |
+| Understand the system; change the sync, Dagster wiring, the lock, the access model, compaction, Spark's maintenance or the climate job | [docs/architecture.md](docs/architecture.md) |
 | Write or change a dbt model, test or macro; understand a dbt-oss quirk | [docs/dbt.md](docs/dbt.md) |
-| Run, load, backfill, compact or inspect the lakehouse; fix a failure | [docs/operations.md](docs/operations.md) |
+| Run, load, backfill, compact, maintain, reclaim or inspect the lakehouse; vacuum; run the climate job; fix a failure | [docs/operations.md](docs/operations.md) |
 | Set up, run tests, understand CI; add a table, column, model, element or asset; upgrade a pin | [docs/development.md](docs/development.md) |
 | Quote a time, size, memory figure or row count | [docs/measurements.md](docs/measurements.md) |
 | Know why a design choice was made, or what changed during the build (R, M, F numbers) | [the design spec](docs/superpowers/specs/2026-11-30-mini-lakehouse-design.md), section 17 |
+| Know why Spark is here, how it was decided, or what changed while it was built | [the Spark spec](docs/superpowers/specs/2026-12-05-spark-second-engine-design.md), sections 1, 5 and 19 |
 | Know whether something was left out, tried or is known | [docs/postponed.md](docs/postponed.md) |
 | See every document, one line each | [docs/README.md](docs/README.md) |
 
@@ -185,7 +193,8 @@ Change the docs in the same commit as the behaviour:
 - `EXERCISES.md` quotes messages and counts: if a change breaks an exercise's check, tell the
   owner rather than rewriting it.
 
-The design spec and the plan record the first version; change only their links.
+The design specs and the plans record what was designed and built (the first version, then
+Spark); change only their links.
 
 ### Version constraints
 

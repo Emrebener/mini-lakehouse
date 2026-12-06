@@ -64,7 +64,7 @@ differs.
 |---|---|---|---|
 | `lakehouse` (the main one, `MAIN_WAREHOUSE` in `settings.py`) | `warehouse/` | `make up` | The default years in RAW, STAGING and MARTS |
 | `lakehouse_full` | `lakehouse_full/` | For the full-history measurement ([measurements](measurements.md#the-load)); `make warehouse NAME=lakehouse_full` creates the same | Every year NOAA publishes, in RAW only |
-| `test_<8 hex>` | `test_<8 hex>/` | Each integration test session | Fixture data. The warehouse is deleted at the end of the session; its folder stays. |
+| `test_<8 hex>` | `test_<8 hex>/` | Each integration test session | Fixture data. At the end of the session its tables are dropped with purge, so the catalog deletes their files, and the warehouse is deleted ([development.md](development.md#the-test-warehouse)). |
 | Any other `NAME` | `NAME/` | `make warehouse NAME=...` | Whatever is loaded into it |
 
 The storage profile: S3, `flavor` `s3-compat`, path-style access, endpoint and STS endpoint

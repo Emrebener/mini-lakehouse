@@ -1,15 +1,17 @@
 import dataclasses
-import json
 import os
 import subprocess
-import urllib.request
+import time
 import uuid
 
 import duckdb
 import pytest
 
+# management and warehouse_id: test_services.py and EXERCISES.md import them from here.
+from mini_lakehouse.catalog import delete_warehouse, management, warehouse_id  # noqa: F401
 from mini_lakehouse.dbt_runtime import run_dbt
 from mini_lakehouse.lakehouse import CATALOG, connect
+from mini_lakehouse.reclaim import purge_tables
 from mini_lakehouse.settings import REPO_ROOT, Settings
 from mini_lakehouse.source import elements_sql
 from mini_lakehouse.spark_runtime import run_spark
@@ -23,21 +25,8 @@ from mini_lakehouse.tables import (
 )
 from tests.support.ghcn_fixture import make_source
 
+# Where create_warehouse runs scripts/lakekeeper_setup.sh.
 MANAGEMENT_URL = "http://127.0.0.1:8181"
-
-
-def management(path: str, method: str = "GET", body: dict | None = None) -> dict | None:
-    """Call Lakekeeper's management API; returns the parsed JSON body, or None if empty."""
-    data = json.dumps(body).encode() if body is not None else None
-    request = urllib.request.Request(
-        MANAGEMENT_URL + path,
-        data=data,
-        method=method,
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(request, timeout=30) as response:
-        payload = response.read()
-    return json.loads(payload) if payload else None
 
 
 def store_credentials() -> tuple[str, str]:
@@ -71,13 +60,6 @@ def create_warehouse(name: str) -> None:
     )
 
 
-def warehouse_id(name: str) -> str:
-    for warehouse in management("/management/v1/warehouse")["warehouses"]:
-        if warehouse["name"] == name:
-            return warehouse.get("id") or warehouse["warehouse-id"]
-    raise LookupError(f"no warehouse named {name}")
-
-
 def reset_lake(con: duckdb.DuckDBPyConnection) -> None:
     """Drop every table, view and namespace in the attached catalog."""
     rows = con.execute(
@@ -97,7 +79,11 @@ def reset_lake(con: duckdb.DuckDBPyConnection) -> None:
 
 @pytest.fixture(scope="session")
 def test_settings(tmp_path_factory) -> Settings:
-    """Settings for a throwaway warehouse `test_<8 hex>`, removed after the session."""
+    """Settings for a throwaway warehouse `test_<8 hex>`, removed after the session.
+
+    At the end every table is dropped with purge. Lakekeeper deletes a warehouse only once it
+    has finished purging, those of the `lake` fixture included, so its folder is then empty.
+    """
     name = f"test_{uuid.uuid4().hex[:8]}"
     create_warehouse(name)
     settings = dataclasses.replace(
@@ -110,11 +96,9 @@ def test_settings(tmp_path_factory) -> Settings:
         yield settings
     finally:
         try:
-            teardown = connect(settings)
-            reset_lake(teardown)
-            teardown.close()
+            purge_tables(settings)
         finally:
-            management(f"/management/v1/warehouse/{warehouse_id(name)}", "DELETE")
+            delete_warehouse(name)
 
 
 @pytest.fixture
@@ -125,10 +109,23 @@ def con(test_settings):
 
 
 @pytest.fixture
-def lake(con):
-    """The test warehouse, emptied before the test."""
-    reset_lake(con)
+def lake(test_settings, con):
+    """The test warehouse, emptied before the test: every table dropped with purge.
+
+    It does not wait: the catalog deletes the files in the background, and new tables get new
+    folders.
+    """
+    purge_tables(test_settings, wait=False)
     return con
+
+
+def wait_until(condition, timeout: float, interval: float = 1.0) -> None:
+    """Poll `condition()` until it is true; TimeoutError after `timeout` seconds."""
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Not true after {timeout:g} s.")
+        time.sleep(interval)
 
 
 @pytest.fixture

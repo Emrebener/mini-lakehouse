@@ -73,6 +73,9 @@ job's `SparkJobFailed` ends with the last 40 lines of each, the job's own last.
 | `backfill.py` | `python -m mini_lakehouse.backfill` (`make backfill-all`) |
 | `dbt_runtime.py` | `check_driver`, `dbt_env`, `run_dbt`; `python -m mini_lakehouse.dbt_runtime` |
 | `spark_runtime.py` | `run_spark`, `spark_command`, `SparkJobFailed`: runs a job of `spark/jobs/` in the Compose service ([The Spark image](#the-spark-image)) |
+| `catalog.py` | Lakekeeper's REST catalog and management API: `rest`, `management`, listing tables, views and namespaces, `table_location`, `drop_table`, `register_table`, `delete_warehouse`, `CatalogError` |
+| `store.py` | Reads of SeaweedFS's filer through `weed shell`: `folder_bytes` (`fs.du`), `entries` (`fs.ls`), `metadata_files`, `to_filer_path` and `to_s3_uri` |
+| `reclaim.py` | `purge_tables` (drops every table of a warehouse with purge, so the catalog deletes its files), `warehouse_folder` |
 | `dbt_project.py` | `DBT_PROJECT`, `dbt_resource`, `dbt_environment`, `prepare` |
 | `definitions.py` | The Dagster code location: loads `defs/` |
 | `defs/` | `ingestion.py`, `dbt.py`, `automation.py`, `maintenance.py`, `resources.py` ([architecture.md](architecture.md#dagster)) |
@@ -144,14 +147,22 @@ only TAVG, so no row), 4 in `fct_station_month` and 5 in `dim_station`.
 - The session fixture `test_settings` creates a warehouse `test_<8 hex>` with `create_warehouse`,
   which runs `scripts/lakekeeper_setup.sh <name>` on the host against `http://127.0.0.1:8181`, with
   the key pair read from `.env`. Its settings use that warehouse, `max_delete_share=1.0` and a lock
-  file of their own in a temporary folder. At the end of the session it drops every table and
-  namespace and deletes the warehouse. The warehouse's files stay in the bucket.
-- The `lake` fixture drops every table first, so each test that uses it starts empty. `con` is a
-  connection, `src` a fixture source under `tmp_path`, `connect_fresh` opens new connections.
+  file of their own in a temporary folder. At the end of the session `purge_tables` drops every
+  view, every table with purge and every namespace through the catalog, and waits until those
+  tables' folders are empty. Then `delete_warehouse` deletes the warehouse: Lakekeeper refuses
+  until it has finished every purge, so it tries again each second. No file stays in the bucket,
+  except those of a table a test dropped with DuckDB, whose `DROP TABLE` asks for no purge. Empty
+  folders can stay in the filer.
+- The `lake` fixture drops every table with purge first (`purge_tables` without waiting), so each
+  test that uses it starts empty. `con` is a connection, `src` a fixture source under `tmp_path`,
+  `connect_fresh` opens new connections.
 - Helpers in `tests/integration/conftest.py`: `sync_year(con, src, year, **kw)`,
   `load_raw(con, src)` (2024, 2025 and the four reference tables), `build(test_settings, *select)`
-  (runs `dbt build --select ...` through `run_dbt` and asserts it succeeded), `management(path,
-  method, body)` for Lakekeeper's management API, `warehouse_id(name)` and `reset_lake(con)`.
+  (runs `dbt build --select ...` through `run_dbt` and asserts it succeeded),
+  `wait_until(condition, timeout)` and `reset_lake(con)` (drops everything with DuckDB, so the
+  files stay). `management(path, method, body)` for Lakekeeper's management API and
+  `warehouse_id(name)` come from `mini_lakehouse.catalog` and can be imported from the conftest
+  too.
 - The fixture `spark_job` runs a job through `run_spark` against the test warehouse and returns
   its result: `spark_job("ping.py", "lake.raw.ghcn_daily")`. It takes `writes`, `catalogs`
   (default `{"lake": <the test warehouse>}`) and `read_only`. Each call starts a container and

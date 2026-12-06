@@ -123,10 +123,13 @@ with the bucket prefix `NAME/`.
   `DAGSTER_HOME` too, as [EXERCISES.md](../EXERCISES.md) exercise 0 does for its practice
   warehouse.
 - **Which warehouses exist:** `curl -fsS http://127.0.0.1:8181/management/v1/warehouse`.
-- **Removing one:** there is no Make target. The integration tests' teardown drops every table and
-  namespace, then calls `DELETE /management/v1/warehouse/<id>` (`tests/integration/conftest.py`);
-  [EXERCISES.md](../EXERCISES.md#when-you-are-done) does the same for its practice warehouse. The
-  warehouse's files stay in the bucket
+- **Removing one:** there is no Make target. The integration tests' teardown drops every table
+  with purge and every namespace through the catalog, then deletes the warehouse
+  (`purge_tables` and `delete_warehouse`, [development.md](development.md#the-test-warehouse)):
+  the catalog deletes the dropped tables' files. Lakekeeper refuses to delete a warehouse while a
+  purge is unfinished (409, `WarehouseHasUnfinishedTasks`).
+  [EXERCISES.md](../EXERCISES.md#when-you-are-done) drops its practice warehouse's tables with
+  DuckDB, which asks for no purge, so those files stay in the bucket
   ([postponed](postponed.md#files-of-dropped-tables-and-deleted-warehouses)).
 
 ## Compaction

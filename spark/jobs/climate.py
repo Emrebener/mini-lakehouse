@@ -34,6 +34,11 @@ from weather import changes, station_days, station_months, station_normals, vali
 SOURCE_TABLE = "source.raw.ghcn_daily"
 MONTH_KEYS = ["station_id", "month_start"]
 NORMAL_KEYS = ["station_id", "month"]
+# Set on the tables the job creates, so that a change of Iceberg's defaults cannot change what
+# DuckDB 2.0.1 must read: format version 2, and a MERGE that rewrites data files rather than
+# writing delete files, as the tests ran (Iceberg 1.12.0's defaults, configuration.md). The job
+# runs no UPDATE or DELETE, so write.update.mode and write.delete.mode are not set.
+TABLE_PROPERTIES = {"format-version": "2", "write.merge.mode": "copy-on-write"}
 
 # Every change in one statement, so the table gets one snapshot. A gone row (`_gone`) carries
 # only its key, which the table holds, so it always matches; `NOT s._gone` only makes sure that
@@ -173,9 +178,11 @@ def write_changes(
 def create_table(
     spark: SparkSession, new: DataFrame, table: str, partition_by: Column | None
 ) -> dict:
-    """Create `table` from `new` with the DataFrame writer, in one snapshot: every row is
-    inserted."""
+    """Create `table` from `new` with the DataFrame writer, in one snapshot, with
+    TABLE_PROPERTIES: every row is inserted."""
     writer = new.writeTo(table)
+    for name, value in TABLE_PROPERTIES.items():
+        writer = writer.tableProperty(name, value)
     if partition_by is not None:
         writer = writer.partitionedBy(partition_by)
     writer.create()

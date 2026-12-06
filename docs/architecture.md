@@ -566,8 +566,10 @@ the read-only list; the source may be on it.
   insert and update. So the dbt difference marts write a gone row as a tombstone
   (`_is_deleted = true`), and a post-hook deletes it in a second commit
   ([dbt.md](dbt.md#tombstones)).
-- **Copy-on-write,** Iceberg's default for `MERGE` (`write.merge.mode`): it rewrites the data
-  files that hold a changed row, and writes no delete file. DuckDB reads both tables.
+- **Copy-on-write and format version 2,** set on the tables when the job creates them
+  (`write.merge.mode`, `format-version`). They are Iceberg 1.12.0's defaults, pinned so that a
+  new default cannot change what DuckDB must read. The `MERGE` rewrites the data files that hold
+  a changed row, and writes no delete file. DuckDB reads both tables.
 - **The result** gives `source_rows`, the `total-records` of RAW's current snapshot, and for each
   table: whether it was created, its rows, the rows inserted, updated and deleted, and the
   snapshot written (null when nothing was). `total-records` counts every row in the data files,

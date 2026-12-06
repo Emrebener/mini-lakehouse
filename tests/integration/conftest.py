@@ -93,6 +93,9 @@ def test_settings(tmp_path_factory) -> Settings:
         warehouse=name,
         max_delete_share=1.0,
         lock_path=tmp_path_factory.mktemp("lock") / "lakehouse.lock",
+        # The climate job reads and writes this warehouse too, never the real ones.
+        climate_source=name,
+        climate_warehouse=name,
     )
     try:
         yield settings

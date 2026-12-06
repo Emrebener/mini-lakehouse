@@ -7,8 +7,8 @@ Source and target are both the test warehouse. Each `climate` call is a Spark ru
 import pytest
 
 from mini_lakehouse import catalog
-from mini_lakehouse.climate_check import differing_station_months
-from mini_lakehouse.lakehouse import latest_snapshot_id
+from mini_lakehouse.climate_check import CLIMATE_CATALOG, differing_station_months
+from mini_lakehouse.lakehouse import attach, latest_snapshot_id
 from mini_lakehouse.spark_runtime import SparkJobFailed, climate
 from tests.support.ghcn_fixture import CHANGED_2025, A, B, write_year
 
@@ -32,6 +32,25 @@ class AnyInt:
 ANY_INT = AnyInt()
 
 
+def table_format(con, table: str) -> dict:
+    """What DuckDB reads of a table's layout: its partition fields as (transform, column), its
+    format version and its MERGE mode. Of the catalog's load-table response only the format
+    version is selected: the response also holds vended credentials."""
+    partitioned_by = con.execute(
+        f"SELECT transform, source_column FROM iceberg_partition_specs({table}) "
+        "WHERE is_default AND field_id IS NOT NULL ORDER BY field_id"
+    ).fetchall()
+    version = con.execute(
+        f'SELECT metadata."format-version"::INTEGER FROM iceberg_load_table_response({table})'
+    ).fetchone()[0]
+    properties = dict(con.execute(f"SELECT * FROM iceberg_table_properties({table})").fetchall())
+    return {
+        "partitioned_by": partitioned_by,
+        "format_version": version,
+        "merge_mode": properties.get("write.merge.mode"),
+    }
+
+
 @pytest.fixture
 def built(lake, src, test_settings):
     """RAW loaded from BASE and dbt's models built; returns a callable that runs the climate job
@@ -47,7 +66,14 @@ def built(lake, src, test_settings):
     )
 
 
-def test_station_month_equals_dbts_month_fact(built, connect_fresh):
+def test_the_test_settings_keep_the_climate_job_in_the_test_warehouse(test_settings):
+    # So that climate(test_settings) without a source and a target never reads lakehouse_full or
+    # writes lakehouse_climate.
+    assert test_settings.climate_source == test_settings.warehouse
+    assert test_settings.climate_warehouse == test_settings.warehouse
+
+
+def test_station_month_equals_dbts_month_fact(built, test_settings, connect_fresh):
     result = built()
     assert result["source_rows"] == 10  # BASE's rows in raw.ghcn_daily
     assert result["tables"]["station_month"] == {
@@ -67,7 +93,15 @@ def test_station_month_equals_dbts_month_fact(built, connect_fresh):
         "snapshot_id": ANY_INT,
     }
     c = connect_fresh()
+    # The year partition, and the format and MERGE mode that DuckDB was tested on, pinned.
+    pinned = {"format_version": 2, "merge_mode": "copy-on-write"}
+    assert table_format(c, MONTH) == pinned | {"partitioned_by": [("year", "month_start")]}
+    assert table_format(c, NORMAL) == pinned | {"partitioned_by": []}
     assert differing_station_months(c, MONTH, "lake.marts.fct_station_month") == 0
+    # As `make climate-check` reads it: Spark's table through a second attached catalog.
+    attach(c, test_settings.climate_warehouse, CLIMATE_CATALOG, test_settings)
+    spark_table = f"{CLIMATE_CATALOG}.climate.station_month"
+    assert differing_station_months(c, spark_table, "lake.marts.fct_station_month") == 0
     # January, for A and for B
     assert c.execute(f"SELECT count(*) FROM {NORMAL}").fetchone() == (2,)
 
@@ -89,9 +123,13 @@ def test_a_changed_year_is_followed_row_by_row(
     write_year(tmp_path, 2025, CHANGED_2025)  # A's TMAX corrected and a new day; B's month gone
     sync_year(lake, src, 2025)
     build(test_settings, "staging", "marts")
+    # A row lost from Spark's table, here deleted by DuckDB, comes back through the INSERT.
+    lake.execute(
+        f"DELETE FROM {MONTH} WHERE station_id = '{A}' AND month_start = DATE '2024-01-01'"
+    )
     tables = built()["tables"]
     month = tables["station_month"]
-    assert (month["inserted"], month["updated"], month["deleted"]) == (0, 1, 1)
+    assert (month["inserted"], month["updated"], month["deleted"]) == (1, 1, 1)
     assert month["rows"] == 3 and month["snapshot_id"] == ANY_INT
     assert differing_station_months(connect_fresh(), MONTH, "lake.marts.fct_station_month") == 0
     # The normals come from station_month as just merged: A's January has a new TMAX and a TMIN,

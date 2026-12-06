@@ -902,6 +902,19 @@ was found, how, and the task of the plan.
   data file and wrote no delete file. Read: Iceberg 1.12.0's `spark-writes.md` gives the clauses
   the job uses. It also gives `WHEN NOT MATCHED BY SOURCE`, which the job does not use: it needs
   the change set anyway, to count it and to skip an empty one.
+- **A `MERGE` next to DuckDB's delete file** (Task 9): run. A row of `station_month` that DuckDB
+  had deleted (a position-delete file in the 2024 partition) was missing when Spark read the
+  table, so the next run inserted it again, in the `MERGE` that also updated one row and deleted
+  one. DuckDB then found no station-month that differs from `fct_station_month`
+  (`test_a_changed_year_is_followed_row_by_row`). The copy-on-write `MERGE` rewrote only the 2025
+  file; the 2024 file and DuckDB's delete file stayed, and the inserted row went to a new file.
+  A `MERGE` that rewrites a file carrying DuckDB's delete file has not been run.
+- **The tables' format and MERGE mode, pinned** (Task 9): the job creates its tables with
+  `format-version` 2 and `write.merge.mode` `copy-on-write` (`DataFrameWriterV2.tableProperty`),
+  Iceberg 1.12.0's defaults, so that a new default cannot change what DuckDB reads. DuckDB reads
+  both back (`test_station_month_equals_dbts_month_fact`). Read: `format-version` is a reserved
+  property, which Iceberg does not keep among the properties (`configuration.md`), so the test
+  reads it from the metadata.
 - **An empty `MERGE`** (Task 9): run. It commits a snapshot. In a probe on the fixture, a `MERGE`
   whose source was empty moved the table's main branch to a new snapshot (from 1 snapshot to 2),
   through a temporary view and through `DataFrame.mergeInto` alike. So the job counts the change

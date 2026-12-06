@@ -149,8 +149,8 @@ only TAVG, so no row), 4 in `fct_station_month` and 5 in `dim_station`.
 
 - The session fixture `test_settings` creates a warehouse `test_<8 hex>` with `create_warehouse`,
   which runs `scripts/lakekeeper_setup.sh <name>` on the host against `http://127.0.0.1:8181`, with
-  the key pair read from `.env`. Its settings use that warehouse, `max_delete_share=1.0` and a lock
-  file of their own in a temporary folder. At the end of the session `purge_tables` drops every
+  the key pair read from `.env`. Its settings use that warehouse, also as the climate job's source
+  and target, `max_delete_share=1.0` and a lock file of their own in a temporary folder. At the end of the session `purge_tables` drops every
   view, every table with purge and every namespace through the catalog, and waits until those
   tables' folders are empty. Then `reclaim(settings, apply=True)` frees the folders of tables
   that tests dropped with DuckDB, whose `DROP TABLE` asks for no purge

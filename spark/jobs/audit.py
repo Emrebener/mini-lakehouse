@@ -12,10 +12,11 @@ from pyspark.sql import functions as F
 
 
 def snapshots_to_expire(snapshots: DataFrame, cutoff: datetime, keep: int) -> DataFrame:
-    """A snapshot expires when it was committed before the cutoff and is not among the newest
-    `keep`, and the newest one never expires, even with `keep` 0."""
-    # One table's snapshots, numbered together: position 1 is the newest.
-    newest_first = Window.orderBy(F.col("committed_at").desc())
+    """Of one table's snapshots, one expires when it was committed before the cutoff and is not
+    among the newest `keep`, and the newest one never expires, even with `keep` 0."""
+    # All the snapshots numbered together: position 1 is the newest. Two committed at the same
+    # instant are ordered by ID, so every run numbers them the same way.
+    newest_first = Window.orderBy(F.col("committed_at").desc(), F.col("snapshot_id").desc())
     numbered = snapshots.withColumn("position", F.row_number().over(newest_first))
     old = F.col("committed_at") < F.lit(cutoff)
     # max(keep, 1): Iceberg never expires a table's current snapshot.

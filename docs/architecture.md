@@ -64,7 +64,7 @@ differs.
 |---|---|---|---|
 | `lakehouse` (the main one, `MAIN_WAREHOUSE` in `settings.py`) | `warehouse/` | `make up` | The default years in RAW, STAGING and MARTS |
 | `lakehouse_full` | `lakehouse_full/` | For the full-history measurement ([measurements](measurements.md#the-load)); `make warehouse NAME=lakehouse_full` creates the same | Every year NOAA publishes, in RAW only |
-| `test_<8 hex>` | `test_<8 hex>/` | Each integration test session | Fixture data. At the end of the session its tables are dropped with purge, so the catalog deletes their files, and the warehouse is deleted ([development.md](development.md#the-test-warehouse)). |
+| `test_<8 hex>` | `test_<8 hex>/` | Each integration test session | Fixture data. At the end of the session its tables are dropped with purge, the folders of tables that tests dropped with DuckDB are reclaimed, and the warehouse is deleted: the catalog deletes every file, and only empty directories stay ([development.md](development.md#the-test-warehouse)). |
 | Any other `NAME` | `NAME/` | `make warehouse NAME=...` | Whatever is loaded into it |
 
 The storage profile: S3, `flavor` `s3-compat`, path-style access, endpoint and STS endpoint
@@ -404,6 +404,7 @@ writer at a time is enforced twice:
 | The dbt asset, once around the whole build | `defs/dbt.py` |
 | `run_dbt` (`python -m mini_lakehouse.dbt_runtime`, `make full-refresh`) | `dbt_runtime.py` |
 | `make compact` | `maintenance.main` |
+| `make reclaim ARGS=--apply`, the deleted-warehouse mode included | `reclaim.reclaim`, `reclaim.reclaim_deleted_warehouse` |
 
 `sync_table` and `compact` do not take it: their callers do. Reads need no lock.
 

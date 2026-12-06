@@ -7,6 +7,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 MAIN_WAREHOUSE = "lakehouse"
 
 
+class ReadOnlyWarehouse(RuntimeError):
+    """A Spark job that writes, or a reclaim, was pointed at a warehouse on the read-only list
+    (`Settings.read_only_warehouses`)."""
+
+
 @dataclass(frozen=True)
 class Settings:
     catalog_uri: str

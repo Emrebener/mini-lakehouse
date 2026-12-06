@@ -105,7 +105,40 @@ class FakeShell:
     def __call__(self, command, **kwargs):
         assert command == ["docker", "compose", "exec", "-T", "seaweedfs", "weed", "shell"]
         self.inputs.append(kwargs["input"])
+        self.timeout = kwargs.get("timeout")
         return subprocess.CompletedProcess(command, self.returncode, self.stdout, self.stderr)
+
+
+def test_folder_sizes_asks_for_every_folder_in_one_shell(monkeypatch):
+    shell = FakeShell(stdout=DU_SAMPLE + DU_PADDED_SAMPLE)
+    monkeypatch.setattr(store.subprocess, "run", shell)
+    missing = "/buckets/lakehouse/no_such_folder_xyz"
+    assert store.folder_sizes(
+        ["/buckets/lakehouse", "/buckets/lakehouse/test_0064e624", missing]
+    ) == {
+        "/buckets/lakehouse": 13342490922,
+        "/buckets/lakehouse/test_0064e624": 293535,
+        missing: 0,
+    }
+    assert shell.inputs == [
+        f"fs.du /buckets/lakehouse\nfs.du /buckets/lakehouse/test_0064e624\nfs.du {missing}\n"
+    ]
+    assert store.folder_sizes([]) == {}
+    assert len(shell.inputs) == 1  # no shell for no folder
+
+
+def test_a_shell_that_hangs_is_stopped_and_raises(monkeypatch):
+    shell = FakeShell(stdout=DU_PADDED_SAMPLE)
+    monkeypatch.setattr(store.subprocess, "run", shell)
+    store.folder_bytes("/buckets/lakehouse/test_0064e624")
+    assert shell.timeout == 60
+
+    def hang(command, **kwargs):
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(store.subprocess, "run", hang)
+    with pytest.raises(store.StoreError, match="60 s"):
+        store.folder_bytes("/buckets/lakehouse/w")
 
 
 def test_folder_bytes_asks_fs_du_without_a_trailing_slash(monkeypatch):

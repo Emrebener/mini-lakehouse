@@ -1,4 +1,4 @@
-.PHONY: setup up down warehouse lint test test-integration dev load backfill backfill-all full-refresh compact spark-image test-spark
+.PHONY: setup up down warehouse lint test test-integration dev load backfill backfill-all full-refresh compact reclaim spark-image test-spark
 
 CURRENT_YEAR := $(shell date -u +%Y)
 
@@ -91,3 +91,9 @@ full-refresh:
 # Compact the tables that have too many small or delete files; ARGS=--all compacts every table.
 compact:
 	uv run python -m mini_lakehouse.maintenance $(ARGS)
+
+# List the folders that dropped tables left in LAKEHOUSE_WAREHOUSE's prefix; ARGS=--apply has the
+# catalog delete them. ARGS=--list-deleted lists deleted warehouses' folders;
+# ARGS="--deleted-warehouse NAME" lists one, and reclaims it with --apply.
+reclaim:
+	uv run python -m mini_lakehouse.reclaim $(ARGS)

@@ -147,6 +147,13 @@ def table_location(settings: Settings, namespace: str, table: str) -> str:
     return loaded["metadata"]["location"]
 
 
+def view_location(settings: Settings, namespace: str, view: str) -> str:
+    """The view's folder, as `s3://...`: the location in its metadata. A view has a folder of
+    its own, with its metadata files."""
+    loaded = rest(settings, f"/namespaces/{_quote(namespace)}/views/{_quote(view)}")
+    return loaded["metadata"]["location"]
+
+
 def drop_table(settings: Settings, namespace: str, table: str, *, purge: bool) -> None:
     """Drop a table; with `purge`, Lakekeeper then deletes its folder, in a task of its own.
 
@@ -163,6 +170,11 @@ def drop_table(settings: Settings, namespace: str, table: str, *, purge: bool) -
 
 def drop_view(settings: Settings, namespace: str, view: str) -> None:
     rest(settings, f"/namespaces/{_quote(namespace)}/views/{_quote(view)}", "DELETE")
+
+
+def create_namespace(settings: Settings, namespace: str) -> None:
+    """Create a top-level namespace."""
+    rest(settings, "/namespaces", "POST", {"namespace": [namespace]})
 
 
 def drop_namespace(settings: Settings, namespace: str) -> None:

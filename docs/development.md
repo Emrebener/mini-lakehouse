@@ -63,7 +63,7 @@ job's `SparkJobFailed` ends with the last 40 lines of each, the job's own last.
 
 | Module (`src/mini_lakehouse/`) | What it holds |
 |---|---|
-| `settings.py` | `Settings.from_env()` and every environment variable's default; `REPO_ROOT`, `MAIN_WAREHOUSE` |
+| `settings.py` | `Settings.from_env()` and every environment variable's default; `REPO_ROOT`, `MAIN_WAREHOUSE`; `ReadOnlyWarehouse` (`spark_runtime` exports it too) |
 | `lakehouse.py` | `connect` (DuckDB with the catalog attached as `lake`), `writer_lock`, `latest_snapshot_id`, `LakehouseUnavailable` |
 | `tables.py` | `TableSpec`, the five RAW tables, `ensure_table` |
 | `source.py` | `GhcnSource`: the SQL that reads NOAA's files; `elements_sql` for the committed CSV |
@@ -73,9 +73,9 @@ job's `SparkJobFailed` ends with the last 40 lines of each, the job's own last.
 | `backfill.py` | `python -m mini_lakehouse.backfill` (`make backfill-all`) |
 | `dbt_runtime.py` | `check_driver`, `dbt_env`, `run_dbt`; `python -m mini_lakehouse.dbt_runtime` |
 | `spark_runtime.py` | `run_spark`, `spark_command`, `SparkJobFailed`: runs a job of `spark/jobs/` in the Compose service ([The Spark image](#the-spark-image)) |
-| `catalog.py` | Lakekeeper's REST catalog and management API: `rest`, `management`, listing tables, views and namespaces, `table_location`, `drop_table`, `register_table`, `delete_warehouse`, `CatalogError` |
-| `store.py` | Reads of SeaweedFS's filer through `weed shell`: `folder_bytes` (`fs.du`), `entries` (`fs.ls`), `metadata_files`, `to_filer_path` and `to_s3_uri` |
-| `reclaim.py` | `purge_tables` (drops every table of a warehouse with purge, so the catalog deletes its files), `warehouse_folder` |
+| `catalog.py` | Lakekeeper's REST catalog and management API: `rest`, `management`, listing tables, views and namespaces, `table_location`, `view_location`, `drop_table`, `register_table`, `create_namespace`, `delete_warehouse`, `CatalogError` |
+| `store.py` | Reads of SeaweedFS's filer through `weed shell`: `folder_bytes` and `folder_sizes` (`fs.du`, several folders in one call), `entries` (`fs.ls`), `metadata_files`, `to_filer_path` and `to_s3_uri` |
+| `reclaim.py` | `purge_tables` (drops every table of a warehouse with purge, so the catalog deletes its files; refuses the main warehouse unless `allow_main=True`), `warehouse_folder`; the pure `dead_folders` and `dead_prefixes`, `find_dead`, `find_deleted`, `reclaim`, `reclaim_deleted_warehouse`; `python -m mini_lakehouse.reclaim` (`make reclaim`, [operations.md](operations.md#reclaiming-dead-folders)) |
 | `dbt_project.py` | `DBT_PROJECT`, `dbt_resource`, `dbt_environment`, `prepare` |
 | `definitions.py` | The Dagster code location: loads `defs/` |
 | `defs/` | `ingestion.py`, `dbt.py`, `automation.py`, `maintenance.py`, `resources.py` ([architecture.md](architecture.md#dagster)) |
@@ -149,10 +149,13 @@ only TAVG, so no row), 4 in `fct_station_month` and 5 in `dim_station`.
   the key pair read from `.env`. Its settings use that warehouse, `max_delete_share=1.0` and a lock
   file of their own in a temporary folder. At the end of the session `purge_tables` drops every
   view, every table with purge and every namespace through the catalog, and waits until those
-  tables' folders are empty. Then `delete_warehouse` deletes the warehouse: Lakekeeper refuses
-  until it has finished every purge, so it tries again each second. No file stays in the bucket,
-  except those of a table a test dropped with DuckDB, whose `DROP TABLE` asks for no purge. Empty
-  folders can stay in the filer.
+  tables' folders are empty. Then `reclaim(settings, apply=True)` frees the folders of tables
+  that tests dropped with DuckDB, whose `DROP TABLE` asks for no purge
+  ([operations.md](operations.md#reclaiming-dead-folders)). Then `delete_warehouse` deletes the
+  warehouse: Lakekeeper refuses until it has finished every purge, so it tries again each second.
+  No file stays in the bucket. Empty folders can stay in the filer.
+- `test_reclaim.py` makes warehouses of its own (`own_settings`, `throwaway_settings`) where a
+  test must see no dead folder of another test.
 - The `lake` fixture drops every table with purge first (`purge_tables` without waiting), so each
   test that uses it starts empty. `con` is a connection, `src` a fixture source under `tmp_path`,
   `connect_fresh` opens new connections.

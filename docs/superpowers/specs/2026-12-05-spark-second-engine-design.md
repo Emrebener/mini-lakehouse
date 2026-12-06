@@ -831,3 +831,30 @@ was found, how, and the task of the plan.
   `SparkJobFailed` now ends with the last 40 lines of stderr and then of stdout, as
   `output_tail` (it was `stderr_tail`, stderr only), so a caller can match the job's own error
   text (`test_a_failed_job_s_own_message_reaches_the_exception`).
+- **The catalog and a live table's metadata** (Task 4): run. Lakekeeper 0.15.1 refuses to
+  register a live table's newest metadata file under another name: 409
+  `AlreadyExistsException`, "The table UUID in this metadata file belongs to another table, view
+  or generic table in this warehouse, possibly a dropped one"
+  (`test_the_catalog_refuses_to_register_a_live_tables_metadata`). So section 14's fallback, a
+  refusal of folders whose newest file is younger than a day, was not added.
+- **A table whose purge is still queued** (Task 4): run. Its folder looks dead: it holds bytes
+  and a metadata file, and no table is there. The catalog refuses to register that metadata with
+  409 `LocationAlreadyTaken` ("... overlaps the location of a dropped table, view or generic
+  table whose files a purge task will delete"), so no second purge is queued. The reclaim then
+  waits for the folder to empty and counts it as reclaimed; only a folder that neither registers
+  nor empties in time is an error
+  (`test_a_folder_whose_purge_is_still_queued_counts_as_emptied`).
+- **Views have folders** (Task 4; changes section 10): run. A view created by DuckDB gets a folder
+  of its own under the warehouse's prefix, with a metadata file, and load-view gives its location
+  in `metadata.location`. So a folder is dead only when no table and no view is there
+  (`test_a_live_views_folder_is_not_dead`).
+- **More guards in the reclaim** (Task 4; adds to section 10): after registering a folder's
+  metadata file, the reclaim checks that the table's location is that folder before it drops the
+  table with purge. A folder that holds a live location or lies in one is never dead. The reclaim
+  refuses a warehouse whose prefix overlaps another warehouse's. The deleted-warehouse mode also
+  refuses `lakehouse` and any name that is or overlaps a live warehouse's prefix: a warehouse
+  named `warehouse` would get `lakehouse`'s prefix and see its tables as dead folders.
+  `purge_tables` refuses the main warehouse unless called with `allow_main=True`.
+- **The test session's teardown** (Task 4): `purge_tables`, then `reclaim(apply=True)` for the
+  folders of tables that tests dropped with DuckDB, then `delete_warehouse`. The session's folder
+  then holds no file; empty directories stay in the filer.

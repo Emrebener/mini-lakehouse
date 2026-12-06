@@ -48,9 +48,9 @@ Breaking one of these breaks the project. The link after each gives the detail.
    job sets `GHCN_SOURCE_ROOT=/nonexistent`. [development.md](docs/development.md#tests)
 9. **Never write to `lakehouse_full`**: it is the evidence for the full-history measurement.
    **Write to `lakehouse` only when the owner asks**: `docs/measurements.md` describes its state.
-   `make load`, `compact`, `full-refresh`, `backfill`, `backfill-all` and the dbt wrapper all use
-   `lakehouse` unless `LAKEHOUSE_WAREHOUSE` says otherwise (`make backfill` and `backfill-all` also
-   take `WAREHOUSE=`). Reads are fine.
+   `make load`, `compact`, `full-refresh`, `backfill`, `backfill-all`, `reclaim` (only with
+   `ARGS=--apply`) and the dbt wrapper all use `lakehouse` unless `LAKEHOUSE_WAREHOUSE` says
+   otherwise (`make backfill` and `backfill-all` also take `WAREHOUSE=`). Reads are fine.
 10. **No storage keys in clients.** DuckDB, in Python and in dbt, attaches without authorization
     and gets vended, per-table credentials from the catalog (`AUTHORIZATION_TYPE 'none'` in
     `lakehouse.connect`; `authorization_type: NONE` and `VENDED_CREDENTIALS` in `catalogs.yml`).
@@ -92,6 +92,8 @@ make backfill-all WAREHOUSE=<name>   # every year NOAA publishes, one run per ra
                            # ARGS=--dry-run plans only
 make full-refresh          # dbt build --full-refresh, under the writer lock
 make compact               # compaction where needed; ARGS=--all forces every maintained table
+make reclaim               # lists the dead folders of dropped tables (reads only); ARGS=--apply has
+                           # the catalog delete them; ARGS=--list-deleted, ARGS="--deleted-warehouse NAME"
 uv run python -m mini_lakehouse.dbt_runtime build --select stg_ghcn__stations   # dbt, done right
 
 uv run pytest tests/integration/test_sync.py::test_unchanged_source_writes_nothing -m integration

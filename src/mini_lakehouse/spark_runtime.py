@@ -16,7 +16,7 @@ from collections.abc import Collection, Mapping, Sequence
 from contextlib import nullcontext
 
 from mini_lakehouse.lakehouse import writer_lock
-from mini_lakehouse.settings import REPO_ROOT, Settings
+from mini_lakehouse.settings import REPO_ROOT, ReadOnlyWarehouse, Settings
 
 SPARK_ENV_MARKER = "LAKEHOUSE_SPARK_RUNTIME"
 # The catalog as the container sees it, on the Compose network.
@@ -28,10 +28,6 @@ SPARK_IMAGE = "mini-lakehouse-spark"
 SPARK_SUBMIT = "/opt/spark/bin/spark-submit"
 # How many of the last lines of each output stream a failed job's exception carries.
 TAIL_LINES = 40
-
-
-class ReadOnlyWarehouse(RuntimeError):
-    """A job that writes was pointed at a warehouse on the read-only list."""
 
 
 class SparkUnavailable(RuntimeError):

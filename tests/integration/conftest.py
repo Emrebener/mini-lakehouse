@@ -11,7 +11,7 @@ import pytest
 from mini_lakehouse.catalog import delete_warehouse, management, warehouse_id  # noqa: F401
 from mini_lakehouse.dbt_runtime import run_dbt
 from mini_lakehouse.lakehouse import CATALOG, connect
-from mini_lakehouse.reclaim import purge_tables
+from mini_lakehouse.reclaim import purge_tables, reclaim
 from mini_lakehouse.settings import REPO_ROOT, Settings
 from mini_lakehouse.source import elements_sql
 from mini_lakehouse.spark_runtime import run_spark
@@ -81,8 +81,10 @@ def reset_lake(con: duckdb.DuckDBPyConnection) -> None:
 def test_settings(tmp_path_factory) -> Settings:
     """Settings for a throwaway warehouse `test_<8 hex>`, removed after the session.
 
-    At the end every table is dropped with purge. Lakekeeper deletes a warehouse only once it
-    has finished purging, those of the `lake` fixture included, so its folder is then empty.
+    At the end every table is dropped with purge, and the folders of tables that tests dropped
+    with DuckDB, which asks for no purge, are reclaimed. Lakekeeper deletes a warehouse only once
+    it has finished purging, those of the `lake` fixture included, so its folder then holds no
+    file. Empty directories can stay in the filer.
     """
     name = f"test_{uuid.uuid4().hex[:8]}"
     create_warehouse(name)
@@ -97,6 +99,7 @@ def test_settings(tmp_path_factory) -> Settings:
     finally:
         try:
             purge_tables(settings)
+            reclaim(settings, apply=True)
         finally:
             delete_warehouse(name)
 

@@ -124,13 +124,14 @@ with the bucket prefix `NAME/`.
   warehouse.
 - **Which warehouses exist:** `curl -fsS http://127.0.0.1:8181/management/v1/warehouse`.
 - **Removing one:** there is no Make target. The integration tests' teardown drops every table
-  with purge and every namespace through the catalog, then deletes the warehouse
-  (`purge_tables` and `delete_warehouse`, [development.md](development.md#the-test-warehouse)):
-  the catalog deletes the dropped tables' files. Lakekeeper refuses to delete a warehouse while a
-  purge is unfinished (409, `WarehouseHasUnfinishedTasks`).
+  with purge and every namespace through the catalog, reclaims the folders of tables dropped
+  with DuckDB, then deletes the warehouse (`purge_tables`, `reclaim` and `delete_warehouse`,
+  [development.md](development.md#the-test-warehouse)): the catalog deletes the dropped tables'
+  files. Lakekeeper refuses to delete a warehouse while a purge is unfinished (409,
+  `WarehouseHasUnfinishedTasks`).
   [EXERCISES.md](../EXERCISES.md#when-you-are-done) drops its practice warehouse's tables with
-  DuckDB, which asks for no purge, so those files stay in the bucket
-  ([postponed](postponed.md#files-of-dropped-tables-and-deleted-warehouses)).
+  DuckDB, which asks for no purge, so those files stay in the bucket until they are reclaimed
+  ([Reclaiming dead folders](#reclaiming-dead-folders), `--deleted-warehouse`).
 
 ## Compaction
 
@@ -166,6 +167,79 @@ Real runs: [measurements](measurements.md#compaction-make-compact).
 - **A lone data file keeps its delete files.** The rewrite, as `make compact` calls it, never
   rewrites a partition's single data file, so such delete files do not count, and reads still
   apply them ([measurements](measurements.md#why-a-lone-data-file-keeps-its-delete-files)).
+
+## Reclaiming dead folders
+
+```bash
+make reclaim                                             # list the dead folders of LAKEHOUSE_WAREHOUSE
+make reclaim ARGS=--apply                                # have the catalog delete them
+make reclaim ARGS=--list-deleted                         # list the folders of deleted warehouses
+make reclaim ARGS="--deleted-warehouse <name>"           # list one deleted warehouse's folders
+make reclaim ARGS="--deleted-warehouse <name> --apply"   # and have the catalog delete them
+```
+
+`python -m mini_lakehouse.reclaim` (`src/mini_lakehouse/reclaim.py`) frees storage through the
+catalog: Lakekeeper deletes a table's folder when the table is dropped with purge. It uses no
+storage key, and reads the bucket only through SeaweedFS's shell (`fs.ls`, `fs.du`).
+
+- **A dead folder.** Every table and every view has a folder of its own under its warehouse's
+  prefix (`warehouse/<uuid>/` in `lakehouse`). A folder is dead when no table or view of the
+  warehouse is there. DuckDB's `DROP TABLE` asks the catalog for no purge, so a table dropped with
+  DuckDB, or by dbt (a `--full-refresh` drops the old table), leaves its folder and every file in
+  it.
+- **A deleted warehouse's folder.** A top-level folder of the bucket that no warehouse has as its
+  prefix. Deleting a warehouse deletes no file.
+- **The dry run** (no `--apply`) only reads: the catalog's warehouses, tables and views, and the
+  filer. It prints one line per dead folder that holds bytes, then a count and a total:
+
+  ```
+      <bytes>  /buckets/lakehouse/warehouse/<uuid>
+  <n> folders dead (nothing was changed; --apply reclaims them), <total> bytes
+  ```
+
+  A folder without a metadata file ends with `(no metadata file: remove by hand)`. Folders of
+  0 bytes are not listed: the filer keeps a purged table's empty directories.
+- **`--apply`** refuses a warehouse on the read-only list (`LAKEHOUSE_READ_ONLY_WAREHOUSES`,
+  default `lakehouse_full`) and holds the writer lock. For each dead folder with a metadata file,
+  one at a time, it registers the folder's newest `*.metadata.json` as a table `reclaim.r<n>`,
+  checks that the table's location is that folder, drops the table with purge, and waits until
+  the folder holds 0 bytes, for up to 10 minutes. At the end it removes the namespace `reclaim`
+  and lists the dead folders that are left. On `lakehouse` this deletes files of the main
+  warehouse: run it there only when the owner asks (rule 9 in `CLAUDE.md`).
+- **The catalog's own refusals,** seen on Lakekeeper 0.15.1: it does not register a metadata file
+  whose table UUID belongs to a live table (409, `AlreadyExistsException`), nor one whose location
+  overlaps that of a table whose purge is still queued (409, `LocationAlreadyTaken`). A folder of
+  the second kind counts as reclaimed once the queued purge has emptied it.
+- **`--deleted-warehouse NAME`** refuses a live warehouse, a name on the read-only list,
+  `lakehouse`, and a name that is a live warehouse's prefix or overlaps one (such as `warehouse`):
+  the new warehouse would see that warehouse's tables as dead folders. With `--apply` it creates a
+  warehouse `NAME` as `make warehouse` does (`docker compose run --rm -T lakekeeper-setup NAME`), so
+  its prefix is `NAME/`, reclaims its folders as above, and deletes the warehouse again, also when
+  the reclaim fails. The option takes several names.
+
+**Left for removal by hand:**
+
+- **A dead folder with no metadata file.** The catalog cannot register it. Check what it holds
+  with `fs.du <path>`, then remove it with `fs.rm -r <path>` in
+  `docker compose exec seaweedfs weed shell`, as a step of its own.
+- **A folder the purge did not empty in time.** The reclaim stops with a `TimeoutError` that
+  names it; the table is already dropped. Run the dry run again later: if the folder still holds
+  bytes and a metadata file, `--apply` tries again; if not, remove it by hand as above.
+- **A namespace `reclaim` left by a reclaim that was killed part-way.** The next `--apply` refuses
+  to start. A table `reclaim.r<n>` in it was registered from a dead folder. In `uv run python`,
+  with the same `LAKEHOUSE_WAREHOUSE`:
+
+  ```python
+  from mini_lakehouse import catalog
+  from mini_lakehouse.settings import Settings
+
+  settings = Settings.from_env()
+  [t for t in catalog.tables(settings) if t[0] == "reclaim"]          # what is in it
+  catalog.drop_table(settings, "reclaim", "r0", purge=True)           # each r<n>, one by one
+  catalog.drop_namespace(settings, "reclaim")
+  ```
+
+  Then run `--apply` again.
 
 ## Full refresh
 
@@ -374,9 +448,11 @@ Not covered because never seen: a run that outlives its one-hour storage credent
 
 **What grows, and nothing shrinks** ([architecture.md](architecture.md#compaction-and-storage-growth)):
 every commit adds metadata files; every write adds data or delete files; compaction and full
-refreshes leave the files they replace; dropped tables and deleted warehouses leave all their
-files; each integration test session leaves a `test_<hex>/` folder in the bucket. Snapshot expiry
-frees nothing ([postponed](postponed.md#snapshot-expiry-and-orphan-file-cleanup)).
+refreshes leave the files they replace; tables dropped with DuckDB and deleted warehouses leave
+all their files until they are reclaimed ([Reclaiming dead folders](#reclaiming-dead-folders));
+each integration test session leaves the empty directories of a `test_<hex>/` folder in the
+bucket, and no file. Snapshot expiry frees nothing
+([postponed](postponed.md#snapshot-expiry-and-orphan-file-cleanup)).
 
 **Safe to delete** on the host:
 
@@ -402,8 +478,7 @@ that are not: [EXERCISES.md](../EXERCISES.md)'s practice source and Dagster inst
   (every file of every warehouse). `make down` keeps them; `docker compose down -v` would delete
   them.
 - **`.lakehouse.lock`** while a writer runs (see Troubleshooting).
-- **Anything inside a live table's folder in the bucket.** Files that only old snapshots or
-  dropped tables reference could be freed by a cleanup that is not written yet
-  ([postponed](postponed.md#snapshot-expiry-and-orphan-file-cleanup)); deleting by hand is
-  described, untested, in
-  [postponed](postponed.md#files-of-dropped-tables-and-deleted-warehouses).
+- **Anything inside a live table's folder in the bucket.** Files that only old snapshots
+  reference could be freed by a cleanup that is not written yet
+  ([postponed](postponed.md#snapshot-expiry-and-orphan-file-cleanup)). The folder of a dropped
+  table is freed through the catalog: [Reclaiming dead folders](#reclaiming-dead-folders).

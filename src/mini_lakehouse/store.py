@@ -7,6 +7,7 @@ table's location `s3://lakehouse/<key>` is the filer path `/buckets/lakehouse/<k
 
 import re
 import subprocess
+from collections.abc import Iterable
 
 from mini_lakehouse.settings import REPO_ROOT
 
@@ -14,6 +15,8 @@ BUCKET = "lakehouse"
 BUCKET_ROOT = f"/buckets/{BUCKET}"
 S3_ROOT = f"s3://{BUCKET}"
 SHELL = ["docker", "compose", "exec", "-T", "seaweedfs", "weed", "shell"]
+# A shell call that takes longer than this is stopped: a hung filer must not hang a wait loop.
+SHELL_TIMEOUT_SECONDS = 60
 # One line of fs.du: blocks, logical size in bytes, path. Numbers are padded with spaces to a
 # minimum width, so a large one has none before it.
 DU_LINE = re.compile(r"block:\s*\d+\tlogical size:\s*(\d+)\t(.*)")
@@ -69,24 +72,36 @@ def parse_ls(output: str) -> list[str]:
 
 
 def weed(command: str) -> str:
-    """Run one command in SeaweedFS's shell and return what it printed.
+    """Run a command in SeaweedFS's shell, or several, one per line; return what it printed.
 
     The shell exits 0 even on an unknown command, and reports its errors on stderr, so anything
     on stderr counts as a failure.
     """
+    lines = command.splitlines()
+    label = lines[0] + (f" (and {len(lines) - 1} more)" if len(lines) > 1 else "")
     try:
         completed = subprocess.run(
-            SHELL, input=command + "\n", cwd=REPO_ROOT, capture_output=True, text=True, check=False
+            SHELL,
+            input=command + "\n",
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=SHELL_TIMEOUT_SECONDS,
         )
     except FileNotFoundError as err:
         raise StoreError("No `docker` command: the filer is read through Docker Compose.") from err
+    except subprocess.TimeoutExpired as err:
+        raise StoreError(
+            f"SeaweedFS's shell did not finish `{label}` in {SHELL_TIMEOUT_SECONDS} s."
+        ) from err
     if completed.returncode != 0:
         raise StoreError(
-            f"Could not run `{command}` in SeaweedFS's shell (exit {completed.returncode}): "
+            f"Could not run `{label}` in SeaweedFS's shell (exit {completed.returncode}): "
             f"{completed.stderr.strip()} Are the services running? Try `make up`."
         )
     if completed.stderr.strip():
-        raise StoreError(f"`{command}` in SeaweedFS's shell failed: {completed.stderr.strip()}")
+        raise StoreError(f"`{label}` in SeaweedFS's shell failed: {completed.stderr.strip()}")
     return completed.stdout
 
 
@@ -101,13 +116,21 @@ def _plain(path: str) -> str:
     return folder
 
 
-def folder_bytes(path: str) -> int:
-    """The bytes under the folder `path`; 0 if there is no such folder.
+def folder_sizes(paths: Iterable[str]) -> dict[str, int]:
+    """The bytes under each folder of `paths` (0 if there is no such folder), in one shell call.
 
     Asked without a trailing slash: with one, fs.du prints 0 for a folder that holds files.
     """
-    folder = _plain(path)
-    return parse_du(weed(f"fs.du {folder}"), folder)
+    folders = {path: _plain(path) for path in paths}
+    if not folders:
+        return {}
+    output = weed("\n".join(f"fs.du {folder}" for folder in folders.values()))
+    return {path: parse_du(output, folder) for path, folder in folders.items()}
+
+
+def folder_bytes(path: str) -> int:
+    """The bytes under the folder `path`; 0 if there is no such folder."""
+    return folder_sizes([path])[path]
 
 
 def entries(path: str) -> list[str]:

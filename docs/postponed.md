@@ -41,8 +41,9 @@ builds and measures the dbt models for 2024 to 2026 only.
   normals in 1 h 20 min 18 s. The same aggregation in DuckDB took 5 min 20 s one year at a
   time, and ran out of memory at 3 GB as one statement for all years
   ([measurements](measurements.md#the-same-job-in-duckdb)). So at the default 3 GB, a DuckDB
-  rebuild over the full history has to work year by year, as this entry assumed. One statement
-  with fewer threads or more memory was not tried.
+  rebuild over the full history would likely have to work year by year, as this entry assumed
+  (reasoning: that run was the climate aggregation, not dbt's models). One statement with fewer
+  threads or more memory was not tried.
 - **Still open:** the dbt models themselves over the full history. They are not rebuilt in
   PySpark: two implementations of every model would have to stay in step (decided by Emre on
   2026-12-05).
@@ -113,8 +114,8 @@ Removing old table versions and the files only they point to.
 - **Still open: the folders in the real bucket.** On 2026-12-06 the reclaim's dry runs listed 11
   dead folders in `lakehouse`, 1,165,213,657 bytes (the tables of the first, failed default
   load), and 120 folders of deleted warehouses, 98,125,044 bytes
-  ([measurements](measurements.md#the-dead-folders-of-lakehouse-two-dry-runs)). Reclaiming them
-  waits for the owner's word.
+  ([measurements](measurements.md#dead-folders-in-the-bucket-two-dry-runs-of-the-reclaim)).
+  Reclaiming them waits for the owner's word.
 - **By hand** only for a dead folder with no metadata file, which the catalog cannot register: a
   separate, visible step that names it, such as `fs.rm -r <path>` in
   `docker compose exec seaweedfs weed shell`, after `fs.du <path>`.

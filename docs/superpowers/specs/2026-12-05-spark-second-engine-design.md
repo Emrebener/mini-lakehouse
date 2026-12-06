@@ -945,13 +945,14 @@ was found, how, and the task of the plan.
   `LAKEHOUSE_WAREHOUSE` (default `lakehouse`), the warehouse whose `fct_station_month` it compares
   with, so both sides read the same RAW whatever the setting. It reads dbt's table without its
   tombstones (`NOT _is_deleted`).
-- **The normals' rounding** (Task 8, ruling R8; adds to section 9.2): `station_normal` averages
-  each monthly figure as a decimal with 9 places (`exact` in `weather.py`), not as a double: a mean
-  of doubles depends on the order the rows arrive in, so an unchanged rerun would find rows to
-  rewrite. Over the full history, the normals differ from DuckDB's plain average of doubles by at
-  most 4.84e-10; relative to the value, 1,688 differ by more than 1e-9, all close to 0
-  ([measurements](../../measurements.md#sparks-tables-against-duckdbs)). `station_month` uses no
-  such rounding and equals DuckDB's result bit for bit in all 39,185,918 rows.
+- **The normals' rounding** (Task 8, decided during the build; adds to section 9.2):
+  `station_normal` averages each monthly figure as a decimal with 9 places (`exact` in
+  `weather.py`), not as a double: a mean of doubles depends on the order the rows arrive in, so an
+  unchanged rerun would find rows to rewrite. Over the full history, the normals differ from
+  DuckDB's plain average of doubles by at most 4.84e-10; relative to the value, 1,688 differ by more
+  than 1e-9, all close to 0 ([measurements](../../measurements.md#sparks-tables-against-duckdbs)).
+  `station_month` uses no such rounding and equals DuckDB's result bit for bit in all 39,185,918
+  rows.
 - **The Spark tests' own CI job** (Task 10; settles section 6.10's open point and section 13's
   "if the measured time comes near the 20-minute limit"): the Spark tests moved to a job of their
   own, `spark`, before any run failed, chosen by the pytest marker `spark`. The job `integration`

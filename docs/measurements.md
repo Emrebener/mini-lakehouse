@@ -711,10 +711,11 @@ compared with `lakehouse`'s `marts.fct_station_month`.
 - The Spark container's highest sample was 1.661 GiB. The table it wrote has 3 data files,
   11,693,241 bytes. `lakehouse_climate/` then held 389,620,453 bytes.
 
-### The dead folders of `lakehouse`: two dry runs
+### Dead folders in the bucket: two dry runs of the reclaim
 
-Two read-only runs of the reclaim on 2026-12-06, the second at 15:23 UTC. Neither changed
-anything: without `--apply` the reclaim only reads the catalog and the filer.
+Two read-only runs of the reclaim on 2026-12-06. Only the second run's time, 15:23 UTC, was
+recorded. Neither changed anything: without `--apply` the reclaim only reads the catalog and the
+filer.
 
 - **`make reclaim`** (the warehouse `lakehouse`): 11 dead folders, 1,165,213,657 bytes. That is
   the size of the first, failed default load's dropped tables on 2026-12-02

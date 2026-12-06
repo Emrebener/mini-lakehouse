@@ -1,7 +1,7 @@
 """Table maintenance: compaction of small data files and applied delete files (spec 10).
 
-Every compaction leaves the replaced files behind and nothing frees them (spec 6.8), so
-`compact` rewrites only when a partition crosses a threshold, or when forced.
+Every compaction leaves the replaced files behind until Spark's snapshot expiry frees them
+(`make maintain`), so `compact` rewrites only when a partition crosses a threshold, or when forced.
 """
 
 import argparse

@@ -108,7 +108,8 @@ two jobs on the same tables, through the same catalog:
   one row per station and month from 1750 to 2026, with `fct_station_month`'s figures.
   `climate.station_normal` has each station's monthly means over 1991 to 2020. A rerun writes
   only what changed, in one `MERGE` per table that also deletes, so these tables need no
-  tombstones.
+  tombstones: rows that dbt's marts write with `_is_deleted` true and delete in a second commit
+  ([docs/dbt.md](docs/dbt.md#tombstones)).
   Tests: `tests/integration/test_spark_climate.py::test_a_changed_year_is_followed_row_by_row`
   and `::test_an_unchanged_rerun_writes_no_snapshot`. No dbt model is built over the full
   history.
@@ -128,11 +129,12 @@ How it runs:
   `spark/tests/test_session.py::test_a_job_refuses_to_start_without_the_runner`.
 - **With no storage key,** like DuckDB ([Access model](#access-model)).
 
-What it does not do: the sync, dbt and compaction stay with DuckDB, and the dbt marts are not
-built again in PySpark.
+What it does not do: the sync, dbt and compaction stay with DuckDB, and the dbt models are not
+replaced. The climate job writes `fct_station_month`'s rules once more, in PySpark, over the full
+history, and is cross-checked against it.
 
 **For the climate job, DuckDB was the faster tool on this machine.** The same two tables were also
-built with DuckDB 2.0.1 over the same RAW, at its defaults of 3 GB and 4 threads
+built with DuckDB 2.0.1 over the same RAW, at the project's defaults of 3 GB and 4 threads
 ([measurements](docs/measurements.md#the-same-job-in-duckdb)):
 
 | Engine and settings | Time | Result |
@@ -148,11 +150,11 @@ measured. The Spark spec expected DuckDB to be faster on one machine
 ([section 9.5](docs/superpowers/specs/2026-12-05-spark-second-engine-design.md#95-the-same-aggregation-in-duckdb)).
 
 **What the climate job costs**
-([measurements](docs/measurements.md#the-climate-job-over-the-full-history)): about 80 minutes,
-and up to 57.9 GB of Spark's working files (shuffle and checkpoint data) on the host's disk while
-it runs. They are removed with the container. The container's highest memory sample was
-2.036 GiB. A rerun with nothing changed takes as long, 1 h 23 min 7 s, and writes nothing. The
-image is 2,427,491,004 bytes
+([measurements](docs/measurements.md#the-climate-job-over-the-full-history)): about 80 minutes, and
+Spark's working files (shuffle and checkpoint data) on the host's disk while it runs: highest sample
+57.9 GB, taken every 20 seconds, so a peak between samples is missed. They are removed with the
+container. The container's highest memory sample was 2.036 GiB. A rerun with nothing changed takes
+as long, 1 h 23 min 7 s, and writes nothing. The image is 2,427,491,004 bytes
 ([measurements](docs/measurements.md#the-spark-image-the-test-suites-and-ci)).
 
 **Why Spark is here anyway:**
@@ -162,15 +164,16 @@ image is 2,427,491,004 bytes
   `DROP TABLE` leaves the table's folder
   (`tests/integration/test_reclaim.py::test_duckdbs_drop_asks_for_no_purge_and_the_catalogs_does`).
   Lakekeeper's own expiry and orphan removal are in its paid edition (read in its docs). Iceberg's
-  Spark procedures delete files with the table's vended credentials. That is the reason Spark is
-  in the project.
+  Spark procedures delete files with the table's vended credentials. That is the first reason
+  Spark is in the project.
 - **A second engine on the same tables.** Spark reads what DuckDB wrote, and DuckDB reads what
   Spark wrote or maintained.
   Tests: `test_spark_maintenance.py::test_duckdb_reads_the_same_rows_and_only_kept_snapshots` and
   `test_spark_climate.py::test_station_month_equals_dbts_month_fact`. On real data, Spark's
-  `station_month` equals DuckDB's year-by-year result bit for bit in all 39,185,918 rows. It agrees
-  with dbt's `fct_station_month` on `lakehouse`: 1,342,863 station-months compared, 0 differ, with
-  the counts compared exactly and the doubles within 1e-9 relative
+  `station_month` equals DuckDB's year-by-year result bit for bit in all 39,185,918 rows. The same
+  monthly code, run over `lakehouse`'s RAW (`make climate-check`), agrees with dbt's
+  `fct_station_month` there: 1,342,863 station-months compared, 0 differ, with the counts compared
+  exactly and the doubles within 1e-9 relative
   ([measurements](docs/measurements.md#the-cross-check-against-dbt-on-real-data)).
 - **Learning.** This is a portfolio project, and its owner wanted to use Spark on real data and on
   tables that another engine writes.
@@ -305,10 +308,10 @@ expires that snapshot ([Known limitations](#known-limitations)).
   in `compose.yaml`). The catalog reuses tokens, though: on 2026-12-02, a table load at 07:16 UTC
   got a token issued at 06:49:46 UTC, with 33.7 minutes left
   ([measurements](docs/measurements.md#vended-credentials)).
-- **Spark attaches the same way.** The runner gives it the catalog's address, the warehouse, and
-  the header that asks for vended credentials, and nothing else (`spark_runtime.catalog_conf`).
-  The Compose service gets no variable from `.env` and publishes no port. Both runs of the
-  climate job took about 80 minutes, longer than a token lives, with no storage error
+- **Spark attaches the same way.** The runner gives it the catalog's address, the warehouse, and the
+  header that asks for vended credentials, and no storage setting (`spark_runtime.catalog_conf`).
+  The Compose service gets no variable from `.env` and publishes no port. Both runs of the climate
+  job took about 80 minutes, longer than a token lives, with no storage error
   ([measurements](docs/measurements.md#the-climate-job-over-the-full-history)). That Iceberg
   refreshes the credentials was shown on its own in the spike (Spark spec, section
   [6.8](docs/superpowers/specs/2026-12-05-spark-second-engine-design.md#68-credentials-that-expire-running-cost-and-the-batch-job)).
@@ -349,7 +352,7 @@ data on 2026-12-02 (Spark's on 2026-12-06), on a busy desktop machine.
 | **Compact a partition only when its deletes or small files cost reads:** 10% of its rows deleted, 100 delete files, or more than 100 small files to merge. | Every rewrite writes a new copy of what it rewrites, and the replaced files stay until maintenance expires the snapshots that use them. DuckDB's rewrite cannot be limited to the partition that needs it. | The one-time rewrite of two tables into year partitions added 847,142,452 bytes. A round over the two years the daily refresh changes would copy 786,607,728 bytes (computed from file sizes, see [Known limitations](#known-limitations)). | measurements; `tests/unit/test_maintenance.py`, `tests/integration/test_maintenance.py` |
 | **The full history in its own warehouse.** `make warehouse NAME=lakehouse_full`, then `make backfill-all WAREHOUSE=lakehouse_full`; the command refuses the main warehouse without `ARGS=--into-main`, and a second warehouse's runs go to a Dagster instance of its own (`.dagster_homes/<name>`). | dbt reads all of RAW. In the main warehouse, the next build would merge 31 times the default rows, the slow path, and STAGING and MARTS are promised for the default years only. | 3,260,473,317 rows, 10.0 GB, loaded in 48 min, in two runs launched by hand over the two ranges that `make backfill-all` plans, before these commands existed. The command itself ran end to end only on test data. | measurements; `tests/integration/test_backfill.py`, `tests/unit/test_backfill.py` |
 | **Spark for snapshot expiry and orphan files,** with an audit first that predicts which data and delete files expiry will free. With `--apply`, the job fails if Iceberg deleted another number of files. | DuckDB 2.0.1's expiry removes snapshots and deletes no file, and Lakekeeper's own maintenance is in its paid edition. Iceberg's Spark procedures delete files with the table's vended credentials. | A practice warehouse with 2024 to 2026, after `make compact ARGS=--all`, with a cutoff of now and one snapshot kept (the largest possible effect): the audit predicted 6 files and 1,227,868,813 bytes, and the applied run freed exactly those. The folder went from 2,477,084,507 to 1,249,185,466 bytes. DuckDB then read all 12 tables, and the whole load, run again, wrote no snapshot. | measurements; `test_spark_maintenance.py::test_maintenance_deletes_exactly_what_the_audit_predicted`, `::test_an_unchanged_pipeline_run_still_writes_nothing` |
-| **Reclaim the folders of dropped tables through the catalog,** in plain Python, with no storage key. | DuckDB's `DROP TABLE` asks the catalog for no purge, so the folder stays. Lakekeeper deletes a dropped table's folder when the drop asks for a purge. So the reclaim registers a dead folder's newest metadata file as a table and drops that table with purge. | Dropping the practice warehouse's 12 tables with purge took 4 s and its folder from 1,249,185,466 bytes to 0. | measurements; `test_reclaim.py::test_duckdbs_drop_asks_for_no_purge_and_the_catalogs_does`, `::test_a_table_dropped_by_duckdb_is_found_and_reclaimed` |
+| **Reclaim the folders of dropped tables through the catalog,** in plain Python, with no storage key. | DuckDB's `DROP TABLE` asks the catalog for no purge, so the folder stays. Lakekeeper deletes a dropped table's folder when the drop asks for a purge. So the reclaim registers a dead folder's newest metadata file as a table and drops that table with purge. | Dropping the practice warehouse's 12 tables with purge (`purge_tables`, live tables) took 4 s and its folder from 1,249,185,466 bytes to 0. The reclaim's register-and-purge of dead folders has run only in the tests. | measurements; `test_reclaim.py::test_duckdbs_drop_asks_for_no_purge_and_the_catalogs_does`, `::test_a_table_dropped_by_duckdb_is_found_and_reclaimed` |
 | **One batch job in Spark: monthly figures per station over the full history, and 1991 to 2020 normals,** into a warehouse of its own, `lakehouse_climate`. A rerun writes only what changed, in one `MERGE` per table. | No dbt model covers the full history. The job runs the second engine over tables that DuckDB wrote. | 3,260,473,317 rows read; 39,185,918 station-months and 978,101 normals written in 1 h 20 min 18 s. A rerun with nothing changed took 1 h 23 min 7 s and wrote nothing. | measurements; `test_spark_climate.py::test_an_unchanged_rerun_writes_no_snapshot`, `::test_a_changed_year_is_followed_row_by_row` |
 | **Both engines measured on that job,** before saying which one suits it. | The Spark spec expected DuckDB to be faster on one machine, and asked for both runs (section 9.5). | DuckDB year by year: 5 min 20 s, about 15 times as fast as Spark at 2 cores and a 1 GiB heap. DuckDB in one statement ran out of memory at 3 GB. Spark was not tuned. | measurements |
 | **Spark in local mode, one container per job, with a hard memory limit,** started by a runner on the host that takes the writer lock for a job that writes. | No Java on the host. A hard limit kills a runaway job, not the desktop. The lock keeps Spark from writing next to the sync or dbt. | The climate job's container: highest sample 2.036 GiB, under its 3 GiB limit. | measurements; `test_spark_runtime.py::test_exit_137_is_reported_as_the_memory_limit`, `::test_a_writing_job_holds_the_writer_lock_and_a_reading_one_does_not` |
@@ -389,19 +392,23 @@ Smaller decisions, each with a test:
 ## Known limitations
 
 **What frees storage, and what does not.** DuckDB and dbt delete no file here. Spark's
-maintenance and the catalog do. Both were measured on a practice warehouse, not on `lakehouse`,
-whose state is described below. Even then, disk space comes back only when SeaweedFS vacuums its
-volumes.
+maintenance and the catalog do. Both were measured on a practice warehouse. The state of
+`lakehouse` itself is described below. Even then, disk space comes back only when SeaweedFS
+vacuums its volumes.
 
 - **Freed by Spark's maintenance** (`make maintain ARGS=--apply`, or the weekly schedule): the
   data and delete files that only expired snapshots reference, such as those a compaction
   replaced, and orphan files. On the practice warehouse, with a cutoff of now and one snapshot
   kept, the largest possible effect, the folder shrank by 1,227,899,041 bytes
-  ([measurements](docs/measurements.md#maintenance-on-a-practice-warehouse)).
+  ([measurements](docs/measurements.md#maintenance-on-a-practice-warehouse)). Orphan removal has
+  run only in the tests: the practice warehouse had no orphan file.
 - **Freed by the catalog:** the folder of a table dropped with purge. `make reclaim ARGS=--apply`
-  frees the folders of tables that DuckDB dropped, and of deleted warehouses, this way. Dropping
-  the practice warehouse's tables with purge took its folder to 0 bytes
-  ([measurements](docs/measurements.md#disk-space-the-vacuum)).
+  frees the folders of tables that DuckDB dropped, and
+  `make reclaim ARGS="--deleted-warehouse NAME --apply"` those of a deleted warehouse, this way.
+  Dropping the practice warehouse's tables with purge took its folder to 0 bytes
+  ([measurements](docs/measurements.md#disk-space-the-vacuum)). The reclaim itself, which
+  registers a dead folder's metadata and drops it with purge, has run only in the tests
+  (`tests/integration/test_reclaim.py::test_a_table_dropped_by_duckdb_is_found_and_reclaimed`).
 - **Disk space comes back only after a vacuum.** A delete marks bytes in a SeaweedFS volume file
   as garbage, and the file keeps its size until the volume is vacuumed. After the maintenance
   above, the disk bytes did not fall. A vacuum the owner ran by hand freed 1,259,175,535 bytes.
@@ -450,21 +457,24 @@ volumes.
     leaves no file in the bucket, only empty directories
     ([development.md](docs/development.md#the-test-warehouse)).
 
-**The state of `lakehouse` on 2026-12-06.** It has not been maintained or reclaimed. Only the
-reclaim's two dry runs were run on it, and they change nothing. `make reclaim` listed 11 dead
-folders, 1,165,213,657 bytes: the tables of the first, failed default load, which DuckDB dropped.
-`make reclaim ARGS=--list-deleted` listed 120 folders of deleted warehouses, 98,125,044 bytes
-([measurements](docs/measurements.md#the-dead-folders-of-lakehouse-two-dry-runs)). The default
-retention would free no data file there yet. A table keeps its newest 5 snapshots, and the two
-tables the one-time compaction rewrote, `stg_ghcn__observations` and `fct_daily_weather`, have 2
-each. Their first builds' files, 347,927,320 and 491,639,730 bytes, are referenced only by each
-table's older snapshot. They stay until that snapshot is 7 days old and the table has 5 newer
-ones, which daily refreshes that change rows would add. `raw.ghcn_daily`'s current snapshot
-references every one of its data files (Spark spec, section
+**The state of `lakehouse` on 2026-12-06.** It has not been maintained or reclaimed. Of maintenance
+and the reclaim, only the reclaim's dry run ran on it, and that changes nothing: it listed 11 dead
+folders, 1,165,213,657 bytes, the tables of the first, failed default load, which DuckDB dropped. A
+second dry run, `make reclaim ARGS=--list-deleted`, listed 120 folders of deleted warehouses
+elsewhere in the bucket, 98,125,044 bytes
+([measurements](docs/measurements.md#dead-folders-in-the-bucket-two-dry-runs-of-the-reclaim)). The
+default retention would free no data file in `lakehouse` yet. A table keeps its newest 5 snapshots,
+and the two tables the one-time compaction rewrote, `stg_ghcn__observations` and
+`fct_daily_weather`, have 2 each. Their first builds' files, 347,927,320 and 491,639,730 bytes, are
+referenced only by each table's older snapshot
+([measurements](docs/measurements.md#files-from-before-a-table-was-partitioned)). They stay until
+that snapshot is 7 days old and the table has 5 newer ones, which daily refreshes that change rows
+would add. `raw.ghcn_daily`'s current snapshot references every one of its data files (Spark spec,
+section
 [6.9](docs/superpowers/specs/2026-12-05-spark-second-engine-design.md#69-what-expiry-would-free-in-lakehouse-today)),
 so expiring its older snapshots frees no data file. All of this is reasoning from the rule:
-maintenance with the default retention on a warehouse older than 7 days has not been run. Whether
-to expire and reclaim on `lakehouse` once, by hand, is the owner's decision.
+maintenance with the default retention on a warehouse older than 7 days has not been run. Whether to
+expire and reclaim on `lakehouse` once, by hand, is the owner's decision.
 
 Other limitations:
 
@@ -492,8 +502,8 @@ Other limitations:
   loads (3.3 GiB right after the full-history load)
   ([measurements](docs/measurements.md#memory)). A Spark job's container is limited to 3 GiB. The
   climate job's highest sample was 2.036 GiB.
-- **The climate job takes about 80 minutes and up to 57.9 GB of free disk** for Spark's working
-  files, with the default settings, which were not tuned
+- **The climate job takes about 80 minutes, and free disk for Spark's working files** (highest
+  sample 57.9 GB), with the default settings, which were not tuned
   ([What Spark does here](#what-spark-does-here-and-what-it-does-not)).
 - **A mart briefly shows deleted rows during a build.** The merge writes rows with `_is_deleted`
   true, and the post-hook deletes them in a second commit. A reader between the two commits would
@@ -518,7 +528,7 @@ Other limitations:
 | `make compact` | Compacts the tables that have a partition past a threshold (see [Known limitations](#known-limitations)) and prints why. `ARGS=--all` compacts every maintained table. |
 | `make spark-image` | Builds the Spark image `mini-lakehouse-spark` from `spark/Dockerfile`. `make setup` does not build it: the DuckDB pipeline works without it. |
 | `make maintain` | Spark: prints, per table, what snapshot expiry would free and the orphan files, and changes nothing. `ARGS=--apply` expires the snapshots and removes the orphan files, under the writer lock. `ARGS="--keep 1 --tables marts.fct_daily_weather"` changes the retention for one run. |
-| `make reclaim` | Lists the folders that tables dropped with DuckDB left in the warehouse's prefix, and changes nothing. `ARGS=--apply` has the catalog delete them. `ARGS=--list-deleted` lists the folders of deleted warehouses. |
+| `make reclaim` | Lists the folders that tables dropped with DuckDB left in the warehouse's prefix, and changes nothing. `ARGS=--apply` has the catalog delete them. `ARGS=--list-deleted` lists the folders of deleted warehouses, and `ARGS="--deleted-warehouse NAME --apply"` has the catalog delete one's. |
 | `make warehouse NAME=lakehouse_climate`, then `make climate` | Spark: builds `climate.station_month` and `climate.station_normal` in `lakehouse_climate` from `lakehouse_full`'s RAW, which it only reads, writing only what changed. About 80 minutes. |
 | `make climate-check` | Spark's monthly figures from `lakehouse`'s RAW (only read) into `lakehouse_climate`, compared with dbt's `fct_station_month`. Exits 1 if any station-month differs. |
 | `uv run python -m mini_lakehouse.dbt_runtime <dbt args>` | Runs dbt, e.g. `build --select stg_ghcn__stations`: with DuckDB 2.0.1, in UTC, under the writer lock. Plain `dbt` stops at parse with a message saying to use this. |
@@ -534,7 +544,7 @@ Other limitations:
   extension cache: one test installs it, so a first run on a fresh machine downloads it (CI
   installs it in a step before the tests).
 - **In-image tests** (`make test-spark`) run the Spark jobs' pure functions inside the image, on
-  its Python 3.10, with no services and no network.
+  its Python 3.10. They need no services.
 - **Integration tests** need the Compose services, and those marked `spark` also need the image
   (`make spark-image`). They run in a throwaway warehouse `test_<hex>` that the session creates
   and deletes, on a fixture in NOAA's layout: two stations with observations, two years, and
@@ -572,7 +582,8 @@ CI jobs took 27 s, 4 min 59 s and 7 min 29 s
 - [Spark implementation plan](docs/superpowers/plans/2026-12-05-spark-second-engine.md).
 - [Measurements](docs/measurements.md): every number above except the spike's (those are in the
   design specs), with the machine and the commands.
-- [Postponed work](docs/postponed.md): what the first version leaves out, and what is known.
+- [Postponed work](docs/postponed.md): what the first version leaves out, what Spark has since
+  settled, and what is known.
 - [Exercises](EXERCISES.md): hands-on tasks on the finished lakehouse.
 
 ## Data and attribution

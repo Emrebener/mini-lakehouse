@@ -21,7 +21,7 @@ from tests.support.ghcn_fixture import BASE, CHANGED_2025, make_source, write_ye
 
 from .conftest import build, load_raw, sync_year, table_files, vended_connection
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.spark]
 
 ALL_TABLES = (
     "raw.ghcn_daily",

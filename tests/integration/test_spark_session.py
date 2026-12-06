@@ -8,7 +8,7 @@ from mini_lakehouse.spark_runtime import SparkJobFailed
 
 from .conftest import load_raw
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.spark]
 
 
 def test_spark_reads_what_duckdb_wrote_with_no_storage_key(lake, src, spark_job):

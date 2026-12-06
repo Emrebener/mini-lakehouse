@@ -17,9 +17,10 @@ jobs:
       - run: uv run python -c "import duckdb; duckdb.sql('INSTALL httpfs')"
       - run: make test
 
+  # The integration tests that start no Spark container; the job `spark` runs the others.
   integration:
     runs-on: ubuntu-latest
-    # The job takes about 3 minutes; a hung service or test must not hold a runner for 6 hours.
+    # A hung service or test must not hold a runner for 6 hours.
     timeout-minutes: 20
     env:
       # No integration test may read NOAA: a test that used the default source would fail.
@@ -29,7 +30,30 @@ jobs:
       - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
       - run: make setup
       - run: make up
-      - run: make test-integration
+      - run: uv run pytest -m "integration and not spark"
+      - name: Compose logs
+        if: failure()
+        run: docker compose logs --tail 200
+      - name: Stop services
+        if: always()
+        run: make down
+
+  # The Spark image, the in-image tests, and the integration tests marked `spark` (each Spark run
+  # starts a container). A job of its own, so that each job stays within its 20 minutes.
+  spark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # As in `integration`: no test may read NOAA.
+      GHCN_SOURCE_ROOT: /nonexistent
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+      - run: make setup
+      - run: make up
+      - run: make spark-image
+      - run: make test-spark
+      - run: uv run pytest -m "integration and spark"
       - name: Compose logs
         if: failure()
         run: docker compose logs --tail 200

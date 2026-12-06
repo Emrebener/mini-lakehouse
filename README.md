@@ -343,8 +343,9 @@ Other limitations:
 - **Integration tests** need the Compose services and nothing else. They run in a throwaway
   warehouse `test_<hex>` that the session creates and deletes, on a fixture in NOAA's layout: two
   stations with observations, two years, and trimmed real reference files. They never read NOAA.
-- **CI** (`.github/workflows/ci.yml`) runs both on every push: one job runs lint and the unit
-  tests; the other starts the services and runs the integration tests, with
+- **CI** (`.github/workflows/ci.yml`) runs them on every push, in three jobs: one runs lint and
+  the unit tests; one starts the services and runs the integration tests that need no Spark; one
+  builds the Spark image and runs the Spark tests. The last two set
   `GHCN_SOURCE_ROOT=/nonexistent` so that a test reading the real source would fail.
 
 On 2026-12-03: 82 unit tests in 5.6 s, and 57 integration tests in 79 s, on the measured machine

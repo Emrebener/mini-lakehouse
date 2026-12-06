@@ -44,8 +44,9 @@ Breaking one of these breaks the project. The link after each gives the detail.
    `raw/ghcn_daily`, the Python asset's key; renaming breaks the graph and
    `tests/unit/test_definitions.py`. [architecture.md](docs/architecture.md#assets-and-lineage)
 8. **Tests never read NOAA and never write to `lakehouse`.** They use the fixture
-   (`tests/support/ghcn_fixture.py`) and a throwaway warehouse `test_<8 hex>`; CI's integration
-   job sets `GHCN_SOURCE_ROOT=/nonexistent`. [development.md](docs/development.md#tests)
+   (`tests/support/ghcn_fixture.py`) and a throwaway warehouse `test_<8 hex>`; CI's jobs
+   `integration` and `spark` set `GHCN_SOURCE_ROOT=/nonexistent`.
+   [development.md](docs/development.md#tests)
 9. **Never write to `lakehouse_full`**: it is the evidence for the full-history measurement.
    **Write to `lakehouse` only when the owner asks**: `docs/measurements.md` describes its state.
    `make load`, `compact`, `full-refresh`, `backfill`, `backfill-all`, `reclaim` and `maintain`
@@ -81,7 +82,7 @@ make up                    # Postgres, Lakekeeper, SeaweedFS; bootstraps the cat
 make down                  # stops the services; the volumes stay
 make lint                  # ruff check + ruff format --check
 make test                  # unit tests, offline (pytest's addopts deselects integration)
-make test-integration      # needs `make up`; runs in a throwaway warehouse, never reads NOAA
+make test-integration      # needs `make up` and the Spark image; a throwaway warehouse, never NOAA
 make spark-image           # the Spark image (spark/Dockerfile); `make setup` does not build it
 make test-spark            # spark/tests/ inside the image, on its Python 3.10; no services
 make dev                   # Dagster UI on http://127.0.0.1:3000 with .dagster_home
@@ -106,6 +107,8 @@ make climate-check         # Spark's months from lakehouse's RAW into lakehouse_
 uv run python -m mini_lakehouse.dbt_runtime build --select stg_ghcn__stations   # dbt, done right
 
 uv run pytest tests/integration/test_sync.py::test_unchanged_source_writes_nothing -m integration
+uv run pytest -m "integration and not spark"   # needs no Spark image (CI's job `integration`)
+uv run pytest -m "integration and spark"       # the Spark tests (CI's job `spark`)
 uv run dg check defs       # the code location loads
 uv run dg list defs        # assets, checks, jobs, schedules, sensors, resources
 ```
@@ -127,7 +130,7 @@ targets use `.dagster_homes/<warehouse>` with a copy of the same `dagster.yaml`.
 | `reference/ghcn_elements.csv` | The element list, synced into `raw.ghcn_elements` |
 | `compose.yaml` | The services; SeaweedFS's IAM file is rendered from `.env` |
 | `Makefile`, `pyproject.toml`, `uv.lock` | Commands; pins, pytest markers, `addopts` and `testpaths`, ruff, `dg` settings |
-| `.github/workflows/ci.yml` | CI: a unit job and an integration job, on every push |
+| `.github/workflows/ci.yml` | CI on every push, three jobs: `unit`, `integration` (without Spark) and `spark` (the image, the in-image and the Spark integration tests) |
 | `.dagster_home/dagster.yaml` | Dagster's instance config: one run at a time |
 | `docs/` | The guides below, measurements, postponed work, the design spec and the plan |
 

@@ -14,7 +14,7 @@ from tests.support.ghcn_fixture import CHANGED_2025, A, B, write_year
 
 from .conftest import build, load_raw, sync_year
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.spark]
 
 MONTH, NORMAL = "lake.climate.station_month", "lake.climate.station_normal"
 

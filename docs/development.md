@@ -86,7 +86,7 @@ job's `SparkJobFailed` ends with the last 40 lines of each, the job's own last.
 | Suite | Command | Needs | Marker |
 |---|---|---|---|
 | Unit (`tests/unit/`) | `make test` (`uv run pytest`) | No services, no network | none; `addopts = "-m 'not integration'"` in `pyproject.toml` deselects the others |
-| Integration (`tests/integration/`) | `make test-integration` (`uv run pytest -m integration`) | `make up`; `make spark-image` for the Spark tests | `pytestmark = pytest.mark.integration` in every module |
+| Integration (`tests/integration/`) | `make test-integration` (`uv run pytest -m integration`), the Spark tests included | `make up`; `make spark-image` for the Spark tests | `pytestmark = pytest.mark.integration` in every module; the Spark modules also carry `spark` |
 | In-image (`spark/tests/`) | `make test-spark` | `make spark-image`; no services | none; `testpaths = ["tests"]` in `pyproject.toml` keeps the host's pytest out of `spark/` |
 
 One test, or one module:
@@ -98,10 +98,23 @@ uv run pytest tests/integration/test_sync.py::test_unchanged_source_writes_nothi
 
 The current counts and times are in [measurements](measurements.md#the-test-suites).
 
+The marker `spark` splits the integration tests in two. It is on the three modules that run Spark
+jobs: `test_spark_session.py`, `test_spark_maintenance.py` and `test_spark_climate.py`.
+
+```bash
+uv run pytest -m "integration and not spark"   # needs make up; CI's job integration
+uv run pytest -m "integration and spark"       # needs make up and make spark-image; CI's job spark
+```
+
+`make test-integration` runs both halves. Without the image, the Spark tests fail with a message
+that names `make spark-image`. A new module that runs a Spark job (`spark_job`, `maintain`,
+`climate`) carries both markers: `pytestmark = [pytest.mark.integration, pytest.mark.spark]`.
+Without `spark`, CI's job `integration` runs it, and that job builds no image.
+
 - `tests/conftest.py` parses the dbt project (`prepare`) when the session starts, so no test runs
   against a stale `manifest.json`.
-- No test reads NOAA. CI's integration job sets `GHCN_SOURCE_ROOT=/nonexistent`, so a test that
-  used the default source would fail.
+- No test reads NOAA. CI's jobs `integration` and `spark` set `GHCN_SOURCE_ROOT=/nonexistent`, so
+  a test that used the default source would fail.
 - No test writes to the main warehouse. `test_services.py` reads its storage profile and runs
   `make up`, which finds it already there.
 - Warnings from inside `dagster`, `dagster_dbt` and `sqlglot` are expected.
@@ -204,13 +217,20 @@ The same checks by hand: [dbt.md](dbt.md#checking-that-a-build-writes-nothing).
 
 ## CI
 
-`.github/workflows/ci.yml` runs on every push, in two jobs:
+`.github/workflows/ci.yml` runs on every push, in three jobs. They run in parallel, each on a
+runner of its own:
 
 - **`unit`:** `uv sync`, `make lint`, `uv run python scripts/setup_driver.py` (not needed by the
   unit tests: see [Environment](#environment)), install `httpfs`, `make test`.
 - **`integration`:** a 20-minute timeout and `GHCN_SOURCE_ROOT=/nonexistent`; `make setup`,
-  `make up`, `make test-integration`; `docker compose logs --tail 200` on failure; `make down`
-  always.
+  `make up`, `uv run pytest -m "integration and not spark"`; `docker compose logs --tail 200` on
+  failure; `make down` always.
+- **`spark`:** the same timeout, variable and setup; after `make up`, `make spark-image`,
+  `make test-spark` and `uv run pytest -m "integration and spark"`. It ends as `integration`
+  does: the Compose logs on failure, `make down` always.
+
+The Spark tests have a job of their own so that each job stays within its 20 minutes (spec
+section 13). Locally, `make test-integration` still runs every integration test.
 
 `seaweedfs.localhost` resolves on GitHub's runners with no hosts entry (spec section 17).
 

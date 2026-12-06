@@ -207,9 +207,21 @@ def test_maintain_passes_the_retention_settings_and_writes_only_when_applying(S,
     assert keeps == ["5", "1"]
 
 
-def test_the_cli_has_no_flag_for_recent_orphans(capsys):
-    with pytest.raises(SystemExit):
+def test_maintain_with_apply_is_refused_on_a_read_only_warehouse(S, fake_run):
+    # apply must reach run_spark as writes=True: the read-only refusal and the lock depend on it.
+    full = dataclasses.replace(
+        S, warehouse="lakehouse_full", read_only_warehouses=("lakehouse_full",)
+    )
+    with pytest.raises(ReadOnlyWarehouse, match="lakehouse_full"):
+        maintain(full, apply=True)
+    assert fake_run.calls == []
+
+
+def test_the_cli_has_no_flag_for_recent_orphans(fake_run, capsys):
+    with pytest.raises(SystemExit) as err:
         spark_runtime.main(["maintain", "--allow-recent-orphans"])
+    assert err.value.code == 2  # argparse's usage error
+    assert fake_run.calls == []
 
 
 def test_the_cli_prints_a_line_per_table_and_a_total(S, fake_run, monkeypatch, capsys):

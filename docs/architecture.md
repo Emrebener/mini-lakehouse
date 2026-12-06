@@ -510,7 +510,8 @@ What each of these cost on real data: [measurements](measurements.md#compaction-
    finds no file system for `s3://`), and deletes those written before the orphan cutoff when
    `--apply` is given.
 4. **The check.** With `--apply`, the job fails if the procedure deleted another number of data
-   and delete files than the audit predicted. The audit counts the newest snapshots by commit
+   and delete files than the audit predicted. It prints its result first, so a failed run keeps
+   the record of what it deleted. The audit counts the newest snapshots by commit
    time; Iceberg keeps the current snapshot's newest ancestors. The two are the same while a
    table's history is a single line, as everything here writes it; the check is the net if they
    ever differ.

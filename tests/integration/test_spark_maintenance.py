@@ -104,7 +104,6 @@ def churned(test_settings, tmp_path_factory):
             t: con.execute(f"SELECT * FROM lake.{t} ORDER BY ALL").fetchall() for t in ALL_TABLES
         },
         snapshots={t: snapshot_ids(con, t) for t in ALL_TABLES},
-        files={t: table_files(con, t) for t in ALL_TABLES},
         stray=stray,
         src=src,
         root=root,
@@ -152,7 +151,26 @@ def test_an_unknown_table_fails_before_anything_expires(churned, test_settings, 
     assert len(snapshot_ids(con, "raw.ghcn_daily")) == 4
 
 
+def test_a_snapshot_committed_at_the_cutoff_stays(churned, test_settings, con, connect_fresh):
+    # keep 1 alone would leave one snapshot; the cutoff at the third one's commit time leaves two.
+    # So the cutoff reaches Iceberg as the audit reads it, to the millisecond.
+    table = "raw.ghcn_daily"
+    commits = con.execute(
+        f"SELECT timestamp_ms FROM iceberg_snapshots(lake.{table}) ORDER BY sequence_number"
+    ).fetchall()
+    third = commits[2][0].replace(tzinfo=UTC)  # TIMESTAMP_MS has no zone; its value is UTC
+    before = table_files(con, table)
+    result = maintain(test_settings, apply=True, older_than=third, keep=1, tables=[table])
+    [raw] = result["tables"]
+    assert (raw["snapshots_before"], raw["snapshots_after"]) == (4, 2)
+    assert snapshot_ids(connect_fresh(), table) == churned.snapshots[table][2:]
+    gone = before - table_files(connect_fresh(), table)
+    assert {f for f in gone if f.endswith(".parquet")} == set(raw["predicted_paths"])
+    assert raw["deleted_data_files"] + raw["deleted_delete_files"] == raw["predicted_files"]
+
+
 def test_maintenance_deletes_exactly_what_the_audit_predicted(churned, test_settings, con):
+    before = {t: table_files(con, t) for t in ALL_TABLES}
     result = maintain(
         test_settings,
         apply=True,
@@ -163,7 +181,8 @@ def test_maintenance_deletes_exactly_what_the_audit_predicted(churned, test_sett
     )
     for t in result["tables"]:
         name = t["table"]
-        gone = churned.files[name] - table_files(con, name)
+        gone = before[name] - table_files(con, name)
+        assert set(t["orphans"]) <= gone, name  # each orphan reported left the store
         data_gone = {f for f in gone if f.endswith(".parquet")} - set(t["orphans"])
         assert data_gone == set(t["predicted_paths"]), name
         assert t["deleted_data_files"] + t["deleted_delete_files"] == t["predicted_files"], name

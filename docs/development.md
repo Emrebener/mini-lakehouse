@@ -116,7 +116,9 @@ a few rows built in the test, with no catalog and no service.
 - `spark/tests/conftest.py` puts `/opt/mini-lakehouse/spark/jobs` on `sys.path`, so a test
   imports a job module by name (`import session`), as the jobs import each other.
 - The session-scoped fixture `spark` is a local session: `local[1]`, one shuffle partition, UTC,
-  no UI, no catalog.
+  no UI, no catalog. A test that needs no session does not ask for it: `test_maintenance.py`
+  tests the maintenance job's guards against deleting without `--apply` with a stand-in that
+  records the SQL it is given.
 - Write the jobs and these tests for Python 3.10: no `datetime.UTC`, `tomllib` or `except*`,
   which came in 3.11.
 

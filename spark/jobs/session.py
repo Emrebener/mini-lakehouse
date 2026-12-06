@@ -38,5 +38,6 @@ def build_session(app: str) -> SparkSession:
 
 
 def emit_result(result: dict) -> None:
-    """Print the job's result as RESULT_PREFIX and one line of JSON. Call it last."""
+    """Print the job's result as RESULT_PREFIX and one line of JSON. Call it last, or only
+    before a final check that fails the job: the runner's error then carries the line."""
     print(RESULT_PREFIX + json.dumps(result), flush=True)

@@ -64,17 +64,7 @@ def main(argv: list[str]) -> None:
     spark = build_session("maintenance")
     tables = choose_tables(spark, plan.tables)
     entries = [maintain_table(spark, table, plan) for table in tables]
-    if plan.apply:
-        check_prediction(entries)
-    emit_result(
-        {
-            "job": "maintenance",
-            "applied": plan.apply,
-            "cutoff": plan.cutoff.isoformat(),
-            "orphan_cutoff": plan.orphan_cutoff.isoformat(),
-            "tables": entries,
-        }
-    )
+    report(plan, entries)
     spark.stop()
 
 
@@ -187,9 +177,12 @@ def maintain_table(spark: SparkSession, table: str, plan: Plan) -> dict:
         "predicted_paths": sorted(file.file_path for file in freed),
     }
     if plan.apply:
-        # With nothing to expire the procedure changes nothing, but still reads every manifest
-        # of the table to look for files to delete; so it is not called (Spark spec, section 19).
-        entry |= NOTHING_DELETED if nothing_expires else expire_snapshots(spark, table, plan)
+        if nothing_expires:
+            # The procedure would change nothing, but still read every manifest of the table to
+            # look for files to delete; so it is not called (Spark spec, section 19).
+            entry |= NOTHING_DELETED
+        else:
+            entry |= expire_snapshots(spark, table, plan)
         entry["snapshots_after"] = read_snapshots(spark, table).count()
     entry["orphans"] = orphan_files(spark, table, plan)
     return entry
@@ -243,7 +236,9 @@ def orphan_files(spark: SparkSession, table: str, plan: Plan) -> list[str]:
     prefix_listing makes the procedure list the folder through the table's own file access; its
     default listing finds no file system for s3:// (spec 6.5).
     """
-    if plan.recent_orphans:  # refuse_recent_orphans let it through: --allow-recent-orphans, --apply
+    if plan.recent_orphans:
+        # main refused this before the first table; again here, so this is safe on its own.
+        refuse_recent_orphans(plan)
         return remove_recent_orphans(spark, f"lake.{table}", to_millis(plan.orphan_cutoff))
     rows = spark.sql(
         f"CALL lake.system.remove_orphan_files(table => 'lake.{table}', "
@@ -272,6 +267,27 @@ def remove_recent_orphans(spark: SparkSession, table: str, cutoff_ms: int) -> li
         .execute()
     )
     return sorted(result.orphanFileLocations())
+
+
+def report(plan: Plan, entries: list[dict]) -> None:
+    """Print the result, then, with --apply, fail if expiry deleted another number of data and
+    delete files than the audit predicted.
+
+    The result comes first: when the check fails, the deletions are done and cannot be undone,
+    and the result line is their record. The runner's SparkJobFailed then carries it in its
+    output tail.
+    """
+    emit_result(
+        {
+            "job": "maintenance",
+            "applied": plan.apply,
+            "cutoff": plan.cutoff.isoformat(),
+            "orphan_cutoff": plan.orphan_cutoff.isoformat(),
+            "tables": entries,
+        }
+    )
+    if plan.apply:
+        check_prediction(entries)
 
 
 def check_prediction(entries: list[dict]) -> None:

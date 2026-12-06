@@ -208,7 +208,8 @@ files, <bytes> bytes; <n> orphan files removed`.
   message lists the tables there are.
 - **The check after expiry.** With `--apply` the job fails if Iceberg's procedure deleted another
   number of data and delete files than the audit predicted, and names each such table with both
-  numbers. The deletions are done by then: the message is the record of them.
+  numbers. The deletions are done by then. The job prints its result line before the check, so
+  the error (`SparkJobFailed`) still carries the whole result, the record of what was deleted.
 
 ## Reclaiming dead folders
 

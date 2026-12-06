@@ -886,4 +886,6 @@ was found, how, and the task of the plan.
   -> {})`), and the job would have to build such a Java function through PySpark's gateway; it
   does not. Both cutoffs are cut to the millisecond, because Iceberg drops the rest of a
   procedure's timestamp (`DateTimeUtil.microsToMillis`) and compares commit times in
-  milliseconds; the audit then compares the same numbers.
+  milliseconds; the audit then compares the same numbers. The job prints its result before the
+  check of section 12, so a run that fails it still leaves the whole report in the runner's
+  error.

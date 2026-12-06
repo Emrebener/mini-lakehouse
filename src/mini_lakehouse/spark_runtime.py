@@ -252,21 +252,28 @@ def _count(number: int, noun: str) -> str:
     return f"{number} {noun}" + ("" if number == 1 else "s")
 
 
+def maintenance_line(table: dict, *, applied: bool) -> str:
+    """One table's line of a maintenance result, as `make maintain` prints it."""
+    frees = "expiry freed" if applied else "expiry would free"
+    removal = "removed" if applied else "to remove"
+    if applied:
+        snapshots = f"{table['snapshots_before']} -> {table['snapshots_after']} snapshots"
+    else:
+        snapshots = _count(table["snapshots_before"], "snapshot")
+    return (
+        f"{table['table']}: {snapshots}; {frees} {_count(table['predicted_files'], 'file')}, "
+        f"{table['predicted_bytes']:,} bytes; "
+        f"{_count(len(table['orphans']), 'orphan file')} {removal}"
+    )
+
+
 def print_maintenance(result: dict) -> None:
     """One line per table of a maintenance result, then the total."""
     applied = result["applied"]
     frees = "expiry freed" if applied else "expiry would free"
     removal = "removed" if applied else "to remove"
     for table in result["tables"]:
-        if applied:
-            snapshots = f"{table['snapshots_before']} -> {table['snapshots_after']} snapshots"
-        else:
-            snapshots = _count(table["snapshots_before"], "snapshot")
-        print(
-            f"{table['table']}: {snapshots}; {frees} {_count(table['predicted_files'], 'file')}, "
-            f"{table['predicted_bytes']:,} bytes; "
-            f"{_count(len(table['orphans']), 'orphan file')} {removal}"
-        )
+        print(maintenance_line(table, applied=applied))
     files = sum(table["predicted_files"] for table in result["tables"])
     size = sum(table["predicted_bytes"] for table in result["tables"])
     orphans = sum(len(table["orphans"]) for table in result["tables"])

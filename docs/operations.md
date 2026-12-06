@@ -56,18 +56,27 @@ runs, and only once switched on in the UI:
 
 - the schedules `daily_refresh` and `daily_reference_refresh`, and the sensor
   `default_automation_condition_sensor`, for the daily refresh;
-- the schedule `weekly_compaction`, for compaction.
+- the schedule `weekly_compaction`, for compaction;
+- the schedule `weekly_spark_maintenance`, for snapshot expiry and orphan files.
 
 | When (UTC) | What runs |
 |---|---|
 | Every day at 12:00 | `daily_refresh` launches one run of `raw/ghcn_daily` for the previous and the current year; `daily_reference_refresh` launches one run of the four reference tables. The run queue runs them one after the other. |
 | After each RAW run | The sensor requests the dbt models whose RAW parents were updated and passed their checks. That is one dbt build, or two when a tick fell between the RAW runs. |
 | Sundays at 03:00 | `weekly_compaction` runs `compaction_job`: compaction where a partition needs it. |
+| Sundays at 04:00 | `weekly_spark_maintenance` runs `spark_maintenance_job`, one hour after compaction: what `make maintain ARGS=--apply` does, on every table. It logs the same line per table. |
 
 - **Why 12:00:** NOAA's files carried 09:00 to 10:00 UTC timestamps on the days checked
   ([measurements](measurements.md), first section).
 - **A missed day needs no backfill.** Each sync covers a whole year, so the next run catches up.
   Years before the previous one change only when backfilled.
+- **Switching on `weekly_spark_maintenance`** is the owner's go for expiry on `lakehouse` under
+  the retention settings ([Snapshot expiry and orphan files](#snapshot-expiry-and-orphan-files)).
+  Every Sunday it expires the snapshots the retention lets go and removes the orphan files: time
+  travel to those snapshots is given up for good. Like every schedule, it runs only while
+  `make dev` is up and it is switched on. It needs Docker and the Spark image
+  (`make spark-image`). The runner takes the writer lock. A compaction run still going at 04:00
+  finishes first: the run queue holds this one.
 - **On 1 January**, restart `make dev`. The year partitions are fixed when the code location loads,
   so a `make dev` started in the old year keeps syncing only the last year it knows. The new year
   is skipped with a warning until NOAA publishes files for it.
@@ -199,7 +208,8 @@ files, <bytes> bytes; <n> orphan files removed`.
   (`LAKEHOUSE_READ_ONLY_WAREHOUSES`), expires the snapshots and removes the orphan files. Time
   travel to an expired snapshot is gone for good: `AT (VERSION => <id>)` then fails with "Could
   not find snapshot". On `lakehouse` this deletes files of the main warehouse: run it there only
-  when the owner asks (rule 9 in `CLAUDE.md`).
+  when the owner asks (rule 9 in `CLAUDE.md`). The weekly schedule does the same once he switches
+  it on ([Daily operation](#daily-operation)).
 - **A one-off retention.** `--older-than <ISO time>` and `--keep <n>` replace the expiry cutoff
   and the count for one run, `--orphans-older-than <ISO time>` the orphan cutoff. A time without
   a zone is UTC. `--keep` is at least 1: Iceberg always keeps a table's current snapshot.

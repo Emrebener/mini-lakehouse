@@ -13,9 +13,12 @@ from mini_lakehouse.dbt_project import dbt_environment
 from mini_lakehouse.dbt_runtime import MANIFEST_DIR
 from mini_lakehouse.definitions import defs as load_definitions
 from mini_lakehouse.defs import automation
+from mini_lakehouse.defs import maintenance as maintenance_defs
 from mini_lakehouse.defs.automation import daily_reference_refresh, daily_refresh
 from mini_lakehouse.defs.dbt import lakehouse_dbt_assets
 from mini_lakehouse.defs.ingestion import YEARS
+from mini_lakehouse.defs.resources import LakehouseResource
+from mini_lakehouse.lakehouse import writer_lock
 from mini_lakehouse.settings import REPO_ROOT, Settings
 
 DAILY = dg.AssetKey(["raw", "ghcn_daily"])
@@ -184,3 +187,30 @@ def test_weekly_compaction_runs_the_compaction_job_on_sundays_at_3_utc():
     schedule = defs.resolve_schedule_def("weekly_compaction")
     assert schedule.job_name == "compaction_job"
     assert (schedule.cron_schedule, schedule.execution_timezone) == ("0 3 * * 0", "UTC")
+
+
+def test_weekly_spark_maintenance_runs_an_hour_after_compaction():
+    defs = load_definitions()
+    assert defs.resolve_job_def("spark_maintenance_job")
+    schedule = defs.resolve_schedule_def("weekly_spark_maintenance")
+    assert schedule.job_name == "spark_maintenance_job"
+    assert schedule.cron_schedule == "0 4 * * 0" and schedule.execution_timezone == "UTC"
+
+
+def test_the_op_applies_and_never_holds_the_lock_itself(monkeypatch, tmp_path):
+    defs = load_definitions()
+    seen = {}
+
+    def fake_maintain(settings, **kw):
+        with writer_lock(settings, timeout_seconds=0.2):  # free: the op did not take it
+            seen.update(kw, warehouse=settings.warehouse)
+        return {"tables": []}
+
+    monkeypatch.setattr(maintenance_defs, "maintain", fake_maintain)
+    resource = LakehouseResource(warehouse="w1", lock_path=str(tmp_path / "lock"))
+    assert (
+        defs.resolve_job_def("spark_maintenance_job")
+        .execute_in_process(resources={"lakehouse": resource})
+        .success
+    )
+    assert seen == {"apply": True, "warehouse": "w1"}

@@ -301,7 +301,7 @@ Details and the rules for writing a model: [dbt.md](dbt.md#patterns).
 | `defs/ingestion.py` | The five RAW assets and their checks; the partitions `YEARS` |
 | `defs/dbt.py` | `lakehouse_dbt_assets`: every dbt model as an asset, every dbt test as an asset check |
 | `defs/automation.py` | `DBT_AFTER_UPSTREAM`, the jobs `raw_daily_job` and `raw_reference_job`, the schedules `daily_refresh` and `daily_reference_refresh` |
-| `defs/maintenance.py` | The op `compact_tables`, `compaction_job`, the schedule `weekly_compaction` |
+| `defs/maintenance.py` | The op `compact_tables`, `compaction_job`, the schedule `weekly_compaction`; the op `spark_maintenance`, `spark_maintenance_job`, the schedule `weekly_spark_maintenance` |
 | `defs/resources.py` | The resources `lakehouse`, `source` and `dbt` |
 
 ### Assets and lineage
@@ -347,6 +347,7 @@ Details and the rules for writing a model: [dbt.md](dbt.md#patterns).
 | `daily_refresh` | `raw_daily_job` | `0 12 * * *` | `raw/ghcn_daily` for the previous and the current year, in one run (the range stops at the last year the code location knows) |
 | `daily_reference_refresh` | `raw_reference_job` | `0 12 * * *` | The four reference tables, in one run |
 | `weekly_compaction` | `compaction_job` | `0 3 * * 0` (Sundays) | `compact_tables`: compaction where needed |
+| `weekly_spark_maintenance` | `spark_maintenance_job` | `0 4 * * 0` (Sundays) | `spark_maintenance`: `maintain(apply=True)`, snapshot expiry and orphan-file removal in every table under the retention settings ([below](#snapshot-expiry-and-orphan-files)); one log line per table |
 
 The daily refresh is two schedules on one cron because Dagster's scheduler launches a schedule's
 own job only. dbt is not scheduled: each dbt asset has the automation condition
@@ -405,11 +406,11 @@ writer at a time is enforced twice:
 | `run_dbt` (`python -m mini_lakehouse.dbt_runtime`, `make full-refresh`) | `dbt_runtime.py` |
 | `make compact` | `maintenance.main` |
 | `make reclaim ARGS=--apply`, the deleted-warehouse mode included | `reclaim.reclaim`, `reclaim.reclaim_deleted_warehouse` |
-| Every Spark job that writes, whatever the warehouse: `make maintain ARGS=--apply` | `spark_runtime.run_spark`, around the container's whole run |
+| Every Spark job that writes, whatever the warehouse: `make maintain ARGS=--apply`, the op `spark_maintenance` | `spark_runtime.run_spark`, around the container's whole run |
 
 `sync_table` and `compact` do not take it: their callers do. `run_spark` takes it itself, so
-nothing that holds it may call `run_spark` or `maintain`. Reads need no lock: `make maintain`
-without `--apply` takes none.
+nothing that holds it may call `run_spark` or `maintain`: the op `spark_maintenance` takes no
+lock itself. Reads need no lock: `make maintain` without `--apply` takes none.
 
 The watermarks also assume the host's clock never goes back: rows stamped after the clock was set
 back would sort before the watermark and be skipped until a full refresh. Nothing checks for it.

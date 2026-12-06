@@ -72,7 +72,7 @@ job's `SparkJobFailed` ends with the last 40 lines of each, the job's own last.
 | `maintenance.py` | Compaction; `python -m mini_lakehouse.maintenance` (`make compact`) |
 | `backfill.py` | `python -m mini_lakehouse.backfill` (`make backfill-all`) |
 | `dbt_runtime.py` | `check_driver`, `dbt_env`, `run_dbt`; `python -m mini_lakehouse.dbt_runtime` |
-| `spark_runtime.py` | `run_spark`, `spark_command`, `SparkJobFailed`: runs a job of `spark/jobs/` in the Compose service ([The Spark image](#the-spark-image)) |
+| `spark_runtime.py` | `run_spark`, `spark_command`, `SparkJobFailed`: runs a job of `spark/jobs/` in the Compose service ([The Spark image](#the-spark-image)); `maintain`, which runs `spark/jobs/maintenance.py`; `python -m mini_lakehouse.spark_runtime maintain` (`make maintain`, [operations.md](operations.md#snapshot-expiry-and-orphan-files)) |
 | `catalog.py` | Lakekeeper's REST catalog and management API: `rest`, `management`, listing tables, views and namespaces (top-level; `child_namespaces` for those under one), `table_location`, `view_location`, `drop_table`, `register_table`, `create_namespace`, `delete_warehouse`, `CatalogError` |
 | `store.py` | Reads of SeaweedFS's filer through `weed shell`: `folder_bytes` and `folder_sizes` (`fs.du`, several folders in one call), `entries` (`fs.ls`), `metadata_files`, `to_filer_path` and `to_s3_uri` |
 | `reclaim.py` | `purge_tables` (drops every table of a warehouse with purge, so the catalog deletes its files; refuses the main warehouse unless `allow_main=True`), `warehouse_folder`; the pure `dead_folders` and `dead_prefixes`, `find_dead`, `find_deleted`, `reclaim`, `reclaim_deleted_warehouse`; `python -m mini_lakehouse.reclaim` (`make reclaim`, [operations.md](operations.md#reclaiming-dead-folders)) |
@@ -163,7 +163,9 @@ only TAVG, so no row), 4 in `fct_station_month` and 5 in `dim_station`.
   `load_raw(con, src)` (2024, 2025 and the four reference tables), `build(test_settings, *select)`
   (runs `dbt build --select ...` through `run_dbt` and asserts it succeeded),
   `wait_until(condition, timeout)` and `reset_lake(con)` (drops everything with DuckDB, so the
-  files stay). `management(path, method, body)` for Lakekeeper's management API and
+  files stay). `vended_connection(con, table)` opens a second DuckDB connection with the
+  credentials the catalog vends for one table, and `table_files(con, table)` lists every object
+  in that table's folder with it, as `s3://` URIs, so a file no metadata references counts too. `management(path, method, body)` for Lakekeeper's management API and
   `warehouse_id(name)` come from `mini_lakehouse.catalog` and can be imported from the conftest
   too.
 - The fixture `spark_job` runs a job through `run_spark` against the test warehouse and returns

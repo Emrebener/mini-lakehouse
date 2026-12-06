@@ -168,6 +168,48 @@ Real runs: [measurements](measurements.md#compaction-make-compact).
   rewrites a partition's single data file, so such delete files do not count, and reads still
   apply them ([measurements](measurements.md#why-a-lone-data-file-keeps-its-delete-files)).
 
+## Snapshot expiry and orphan files
+
+```bash
+make maintain                                   # what expiry would free, and the orphan files
+make maintain ARGS=--apply                      # expire the snapshots, remove the orphan files
+make maintain ARGS="--keep 1 --tables marts.fct_daily_weather"   # another retention, one table
+```
+
+`python -m mini_lakehouse.spark_runtime maintain` runs `spark/jobs/maintenance.py` in the Spark
+container, on the warehouse `LAKEHOUSE_WAREHOUSE` names. Build the image first with
+`make spark-image`. How the job works: [architecture.md](architecture.md#snapshot-expiry-and-orphan-files).
+It prints one line per table, then the total:
+
+```
+raw.ghcn_daily: <n> snapshots; expiry would free <n> files, <bytes> bytes; <n> orphan files to remove
+Total, <n> tables: expiry would free <n> files, <bytes> bytes; <n> orphan files to remove. A dry run: nothing was changed (--apply deletes them).
+```
+
+With `--apply` a line reads `raw.ghcn_daily: <before> -> <after> snapshots; expiry freed <n>
+files, <bytes> bytes; <n> orphan files removed`.
+
+- **The audit and the dry run.** Without `--apply` the job only reads: for each table, the
+  snapshots that would expire and the data and delete files that only they reference, with their
+  bytes, and the orphan files that a removal would take. It takes no lock.
+- **The retention** comes from three settings ([Settings](#settings)): a snapshot older than
+  `LAKEHOUSE_EXPIRE_DAYS` (default 7) expires, except a table's newest `LAKEHOUSE_EXPIRE_KEEP`
+  (default 5); an orphan file older than `LAKEHOUSE_ORPHAN_DAYS` (default 3) is removed.
+- **`--apply`** takes the writer lock, refuses a warehouse on the read-only list
+  (`LAKEHOUSE_READ_ONLY_WAREHOUSES`), expires the snapshots and removes the orphan files. Time
+  travel to an expired snapshot is gone for good: `AT (VERSION => <id>)` then fails with "Could
+  not find snapshot". On `lakehouse` this deletes files of the main warehouse: run it there only
+  when the owner asks (rule 9 in `CLAUDE.md`).
+- **A one-off retention.** `--older-than <ISO time>` and `--keep <n>` replace the expiry cutoff
+  and the count for one run, `--orphans-older-than <ISO time>` the orphan cutoff. A time without
+  a zone is UTC. `--keep` is at least 1: Iceberg always keeps a table's current snapshot.
+- **Some tables only.** `--tables raw.ghcn_daily,marts.fct_daily_weather` limits the run to
+  those. A name the warehouse does not have stops the run before any table is touched, and the
+  message lists the tables there are.
+- **The check after expiry.** With `--apply` the job fails if Iceberg's procedure deleted another
+  number of data and delete files than the audit predicted, and names each such table with both
+  numbers. The deletions are done by then: the message is the record of them.
+
 ## Reclaiming dead folders
 
 ```bash
@@ -279,6 +321,13 @@ Prefix a command with `env NAME=value` to change one.
 | `LAKEHOUSE_COMPACT_DELETE_SHARE` | `0.10` | A partition needs compaction when its position-delete rows reach this share of its data rows |
 | `LAKEHOUSE_COMPACT_DELETE_FILES` | `100` | ... or when it holds this many delete files |
 | `LAKEHOUSE_COMPACT_SMALL_FILES` | `100` | ... or more than this many data files under 16 MiB |
+| `LAKEHOUSE_EXPIRE_DAYS` | `7` | Spark's maintenance expires a snapshot committed more than this many days ago ... |
+| `LAKEHOUSE_EXPIRE_KEEP` | `5` | ... but never one of a table's newest this many |
+| `LAKEHOUSE_ORPHAN_DAYS` | `3` | It removes a file that no metadata references once the file is this many days old |
+| `LAKEHOUSE_SPARK_MEMORY` | `3g` | The Spark container's memory limit; it gets no swap beyond it |
+| `LAKEHOUSE_SPARK_HEAP` | `1g` | The Spark driver's heap (`--driver-memory`), inside that limit |
+| `LAKEHOUSE_SPARK_CORES` | `2` | N in `local[N]`: the threads Spark runs tasks on |
+| `LAKEHOUSE_READ_ONLY_WAREHOUSES` | `lakehouse_full` | Comma-separated; empty means none. A Spark job that writes, and `make reclaim ARGS=--apply`, refuse these warehouses. |
 
 The `lakehouse` Dagster resource can override `warehouse`, `lock_path` and `max_delete_share` for
 one run, through its config. DuckDB in Python spills to `.tmp/` in the repository
@@ -437,6 +486,9 @@ echo "fs.ls /buckets/lakehouse" | docker compose exec -T seaweedfs weed shell   
 | `make backfill-all` prints "Not loading the full history into `lakehouse`, the main warehouse." | The main warehouse is refused by default | Use `WAREHOUSE=<second warehouse>`, or `ARGS=--into-main` if you mean it. |
 | `Binder Error: Table "<model>" does not have a column with name "<column>"` in a dbt build | A column was added to an incremental model | `uv run python -m mini_lakehouse.dbt_runtime build --full-refresh --select <model>+` ([dbt.md](dbt.md#adding-a-column-to-a-model)) |
 | `make up` fails, or the services are unhealthy | A service did not start | `docker compose ps` and `docker compose logs --tail 200 <service>`. `make down` then `make up` restarts them; the volumes stay. |
+| `SparkJobFailed: maintenance.py was killed at the container's memory limit of 3g (exit 137). Raise LAKEHOUSE_SPARK_MEMORY, ...` (not retried) | The Spark container reached its memory limit and the kernel killed it | Raise `LAKEHOUSE_SPARK_MEMORY`, or lower `LAKEHOUSE_SPARK_HEAP` or `LAKEHOUSE_SPARK_CORES` ([Settings](#settings)), and check the host's free memory. A table whose expiry had committed is correct; files it had not deleted yet are orphans, which a later run removes once they are old enough. |
+| `Refused: the orphan cutoff <time> is less than 24 hours ago. ...` from `make maintain` | `--orphans-older-than`, or `LAKEHOUSE_ORPHAN_DAYS=0`, gave a cutoff less than 24 hours ago | Nothing was done. Give a cutoff at least a day ago: a file that a write still in progress has not committed yet would look like an orphan. |
+| `The audit's prediction differs from what expiry deleted: <table>: predicted <n>, deleted <n> data and <n> delete files` | Iceberg expired another set of snapshots or files than the audit assumed, for example after a rollback left a history that is not a single line (reasoning: never seen) | The snapshots are expired and the files deleted, and the tables stay readable: Iceberg deletes only files that no kept snapshot references. Keep the message, the record of the run, and look for the cause before the next `--apply`. |
 
 Duplicated live keys in one year of `raw.ghcn_daily`:
 
@@ -453,13 +505,13 @@ Not covered because never seen: a run that outlives its one-hour storage credent
 
 ## Storage
 
-**What grows, and nothing shrinks** ([architecture.md](architecture.md#compaction-and-storage-growth)):
+**What grows** ([architecture.md](architecture.md#compaction-and-storage-growth)):
 every commit adds metadata files; every write adds data or delete files; compaction and full
 refreshes leave the files they replace; tables dropped with DuckDB and deleted warehouses leave
 all their files until they are reclaimed ([Reclaiming dead folders](#reclaiming-dead-folders));
 each integration test session leaves the empty directories of a `test_<hex>/` folder in the
-bucket, and no file. Snapshot expiry frees nothing
-([postponed](postponed.md#snapshot-expiry-and-orphan-file-cleanup)).
+bucket, and no file. The files that only old snapshots reference, and orphan files, stay until
+`make maintain ARGS=--apply` deletes them ([Snapshot expiry and orphan files](#snapshot-expiry-and-orphan-files)).
 
 **Safe to delete** on the host:
 
@@ -486,6 +538,6 @@ that are not: [EXERCISES.md](../EXERCISES.md)'s practice source and Dagster inst
   them.
 - **`.lakehouse.lock`** while a writer runs (see Troubleshooting).
 - **Anything inside a live table's folder in the bucket.** Files that only old snapshots
-  reference could be freed by a cleanup that is not written yet
-  ([postponed](postponed.md#snapshot-expiry-and-orphan-file-cleanup)). The folder of a dropped
+  reference, and orphan files, are freed through Iceberg:
+  [Snapshot expiry and orphan files](#snapshot-expiry-and-orphan-files). The folder of a dropped
   table is freed through the catalog: [Reclaiming dead folders](#reclaiming-dead-folders).

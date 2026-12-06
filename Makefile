@@ -1,4 +1,4 @@
-.PHONY: setup up down warehouse lint test test-integration dev load backfill backfill-all full-refresh compact reclaim spark-image test-spark
+.PHONY: setup up down warehouse lint test test-integration dev load backfill backfill-all full-refresh compact reclaim maintain spark-image test-spark
 
 CURRENT_YEAR := $(shell date -u +%Y)
 
@@ -97,3 +97,9 @@ compact:
 # ARGS="--deleted-warehouse NAME" lists one, and reclaims it with --apply.
 reclaim:
 	uv run python -m mini_lakehouse.reclaim $(ARGS)
+
+# Spark's maintenance of LAKEHOUSE_WAREHOUSE: what snapshot expiry would free and the orphan files,
+# changing nothing; ARGS=--apply expires the snapshots and removes the orphan files, under the
+# writer lock. ARGS="--keep 1 --tables marts.fct_daily_weather" changes the retention for one run.
+maintain:
+	uv run python -m mini_lakehouse.spark_runtime maintain $(ARGS)

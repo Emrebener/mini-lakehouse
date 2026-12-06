@@ -865,3 +865,25 @@ was found, how, and the task of the plan.
 - **The test session's teardown** (Task 4): `purge_tables`, then `reclaim(apply=True)` for the
   folders of tables that tests dropped with DuckDB, then `delete_warehouse`. The session's folder
   then holds no file; empty directories stay in the filer.
+- **Reading a metadata table as of a snapshot** (Task 6): run, so no fallback. The form in
+  Iceberg 1.12.0's `spark-queries.md` ("Time Travel with Metadata Tables") works through the
+  REST catalog: `SELECT ... FROM lake.<ns>.<table>.files VERSION AS OF <snapshot id>`. The
+  audit reads it once per snapshot. On the fixture, the files it predicted were exactly the
+  Parquet files gone from the store after expiry, in every table
+  (`test_maintenance_deletes_exactly_what_the_audit_predicted`).
+- **An expiry with nothing to expire** (Task 6): run. With `expire_snapshots` called on all 12
+  fixture tables where no snapshot was old enough, no table got a snapshot or a new metadata file:
+  each one's `metadata-location` stayed the same. Read in Iceberg 1.12.0's source: the action
+  still commits (`RemoveSnapshots.commit` sends the unchanged metadata, and the REST client posts
+  an update with no changes), then reads the kept snapshots' manifests to find what to delete. So
+  the job skips the call when no snapshot expires, to save that work, not to avoid a commit
+  (`test_the_default_retention_expires_nothing_on_fresh_tables`).
+- **The maintenance job's own checks** (Task 6; adds to section 8): before it touches the first
+  table, the job refuses an orphan cutoff newer than 24 hours (unless the flag is given), a
+  `--keep` below 1 (Iceberg's `retainLast` refuses it, `RemoveSnapshots.java`), and an unknown
+  table in `--tables`. The flag for recent orphans works only with `--apply`: Iceberg's
+  procedure makes its dry run by passing a delete function that does nothing (`deleteWith(file
+  -> {})`), and the job would have to build such a Java function through PySpark's gateway; it
+  does not. Both cutoffs are cut to the millisecond, because Iceberg drops the rest of a
+  procedure's timestamp (`DateTimeUtil.microsToMillis`) and compares commit times in
+  milliseconds; the audit then compares the same numbers.

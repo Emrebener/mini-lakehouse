@@ -42,3 +42,5 @@ addopts = "-m 'not integration'"
 [tool.ruff]
 line-length = 100
 extend-exclude = ["docs"]
+# The Spark jobs and their tests run on the Spark image's Python 3.10, which has no datetime.UTC.
+per-file-target-version = { "spark/**/*.py" = "py310" }

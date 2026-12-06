@@ -405,8 +405,11 @@ writer at a time is enforced twice:
 | `run_dbt` (`python -m mini_lakehouse.dbt_runtime`, `make full-refresh`) | `dbt_runtime.py` |
 | `make compact` | `maintenance.main` |
 | `make reclaim ARGS=--apply`, the deleted-warehouse mode included | `reclaim.reclaim`, `reclaim.reclaim_deleted_warehouse` |
+| Every Spark job that writes, whatever the warehouse: `make maintain ARGS=--apply` | `spark_runtime.run_spark`, around the container's whole run |
 
-`sync_table` and `compact` do not take it: their callers do. Reads need no lock.
+`sync_table` and `compact` do not take it: their callers do. `run_spark` takes it itself, so
+nothing that holds it may call `run_spark` or `maintain`. Reads need no lock: `make maintain`
+without `--apply` takes none.
 
 The watermarks also assume the host's clock never goes back: rows stamped after the clock was set
 back would sort before the watermark and be skipped until a full refresh. Nothing checks for it.
@@ -470,13 +473,59 @@ again from `iceberg_files`, so the report says what is left, not what the rewrit
 `compact`, `compact_all` and `needs_compaction` take a `Thresholds`; without one they read the
 thresholds from the environment.
 
-**Storage only grows.** Nothing in this stack has been seen to delete a file:
+**What grows, and what frees it.** Nothing that DuckDB or dbt does here deletes a file:
 
 - every commit adds metadata files, and every write adds data or delete files;
 - compaction and `--full-refresh` leave the files they replace;
-- dropping a table or deleting a warehouse leaves all its files in the bucket;
+- DuckDB's `DROP TABLE` leaves all the table's files in the bucket, and deleting a warehouse
+  leaves all of its;
 - DuckDB 2.0.1's `iceberg_expire_snapshots` removes snapshots from the metadata and deletes no
   file.
 
+Two things delete files: Spark's maintenance, below, and the catalog, which deletes the folder
+of a table dropped with purge ([operations.md](operations.md#reclaiming-dead-folders)) and,
+by Lakekeeper's docs, a table's oldest metadata file once it has more than 100.
 What each of these cost on real data: [measurements](measurements.md#compaction-make-compact).
-What is known about freeing the space: [postponed](postponed.md#snapshot-expiry-and-orphan-file-cleanup).
+
+## Snapshot expiry and orphan files
+
+`spark/jobs/maintenance.py` runs in the Spark container (Spark 4.1.4, Iceberg 1.12.0; spec
+[8](superpowers/specs/2026-12-05-spark-second-engine-design.md#8-maintenance)), started by
+`spark_runtime.maintain` (`make maintain`). For each table of the warehouse:
+
+1. **The audit.** Before anything is deleted, DataFrame code (`spark/jobs/audit.py`) works out
+   what expiry will delete. A snapshot expires when it was committed before the cutoff and is not
+   among the table's newest `keep`. The job reads the `files` metadata table as of each snapshot
+   (`VERSION AS OF`), so it knows which data and delete files each snapshot references. A file is
+   freed when only expiring snapshots reference it: the files of the expiring snapshots, less
+   those of the kept ones (a left anti join).
+2. **Expiry**, only with `--apply`: Iceberg's `expire_snapshots` procedure, with the same cutoff
+   and `retain_last => <keep>`. It deletes the freed files, and the manifests and manifest lists
+   that only expired snapshots used. For a table where no snapshot expires it is not called: it
+   would change nothing, but still read every manifest of the table (Spark spec, section
+   [19](superpowers/specs/2026-12-05-spark-second-engine-design.md#19-changes-during-the-build)).
+3. **Orphan files**: files in the table's folder that no metadata references, such as those
+   DuckDB's own expiry cuts loose, or a file a failed write left. Iceberg's
+   `remove_orphan_files` procedure lists them with `prefix_listing => true` (its default listing
+   finds no file system for `s3://`), and deletes those written before the orphan cutoff when
+   `--apply` is given.
+4. **The check.** With `--apply`, the job fails if the procedure deleted another number of data
+   and delete files than the audit predicted. The audit counts the newest snapshots by commit
+   time; Iceberg keeps the current snapshot's newest ancestors. The two are the same while a
+   table's history is a single line, as everything here writes it; the check is the net if they
+   ever differ.
+
+Both procedures use the table's vended credentials, like every other client
+([Access model](#access-model)): Spark holds no storage key.
+
+**Retention.** A snapshot may expire once it is `LAKEHOUSE_EXPIRE_DAYS` old (default 7), and a
+table always keeps its newest `LAKEHOUSE_EXPIRE_KEEP` (default 5). An orphan is removed once it
+is `LAKEHOUSE_ORPHAN_DAYS` old (default 3, Iceberg's own default). So the files a compaction
+replaced are freed only when the older snapshots are past 7 days and the table has more than 5
+(reasoning from the rule). Time travel to an expired snapshot is gone for good.
+
+**Orphans newer than 24 hours.** A file that a write in progress has not committed yet looks
+like an orphan, so Iceberg's procedure refuses a cutoff less than 24 hours old. The job refuses it
+too, before it touches the first table. Only the tests and the practice measurement pass the
+job's `--allow-recent-orphans` (with `--apply`): the job then calls Iceberg's Action API through
+PySpark's gateway to the JVM (`remove_recent_orphans`), the route the procedure's error names.

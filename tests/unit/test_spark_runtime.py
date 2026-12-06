@@ -1,4 +1,5 @@
 import dataclasses
+import json
 import subprocess
 from types import SimpleNamespace
 
@@ -12,6 +13,7 @@ from mini_lakehouse.spark_runtime import (
     SparkJobFailed,
     SparkUnavailable,
     catalog_conf,
+    maintain,
     parse_result,
     run_spark,
     spark_command,
@@ -185,3 +187,61 @@ def test_a_job_that_prints_no_result_fails_with_its_stderr(S, fake_run):
     fake_run.stderr = "WARN the job ended early\n"
     with pytest.raises(SparkJobFailed, match="the job ended early"):
         run_spark("ping.py", [], S, catalogs={"lake": "w1"}, writes=False)
+
+
+def test_maintain_passes_the_retention_settings_and_writes_only_when_applying(S, fake_run):
+    fake_run.stdout = 'RESULT {"job": "maintenance", "tables": []}\n'
+    maintain(S)
+    args = fake_run.calls[-1].args[0]
+    assert args[args.index("--expire-days") + 1] == "7"
+    assert args[args.index("--keep") + 1] == "5"
+    assert args[args.index("--orphan-days") + 1] == "3"
+    assert "--apply" not in args and "--allow-recent-orphans" not in args
+    with writer_lock(S):  # a dry run takes no lock
+        maintain(S)
+    maintain(S, apply=True, keep=1, tables=["marts.fct_daily_weather"])
+    args = fake_run.calls[-1].args[0]
+    assert "--apply" in args and args[args.index("--tables") + 1] == "marts.fct_daily_weather"
+    # The job's argparse keeps the last --keep, so the override must come after the setting's.
+    keeps = [args[n + 1] for n, arg in enumerate(args) if arg == "--keep"]
+    assert keeps == ["5", "1"]
+
+
+def test_the_cli_has_no_flag_for_recent_orphans(capsys):
+    with pytest.raises(SystemExit):
+        spark_runtime.main(["maintain", "--allow-recent-orphans"])
+
+
+def test_the_cli_prints_a_line_per_table_and_a_total(S, fake_run, monkeypatch, capsys):
+    monkeypatch.setattr(spark_runtime.Settings, "from_env", lambda: S)
+    daily = {
+        "table": "raw.ghcn_daily",
+        "snapshots_before": 4,
+        "predicted_files": 6,
+        "predicted_bytes": 12345,
+        "orphans": [],
+    }
+    states = {
+        "table": "raw.ghcn_states",
+        "snapshots_before": 1,
+        "predicted_files": 1,
+        "predicted_bytes": 100,
+        "orphans": ["s3://lakehouse/w/t/data/stray.parquet"],
+    }
+    result = {"applied": False, "tables": [daily, states]}
+    fake_run.stdout = "RESULT " + json.dumps(result) + "\n"
+    assert spark_runtime.main(["maintain", "--keep", "1", "--tables", "raw.ghcn_daily"]) == 0
+    args = fake_run.calls[-1].args[0]
+    assert args[args.index("--tables") + 1] == "raw.ghcn_daily"
+    daily_line, states_line, total = capsys.readouterr().out.splitlines()
+    assert daily_line == (
+        "raw.ghcn_daily: 4 snapshots; expiry would free 6 files, 12,345 bytes; "
+        "0 orphan files to remove"
+    )
+    assert states_line == (
+        "raw.ghcn_states: 1 snapshot; expiry would free 1 file, 100 bytes; 1 orphan file to remove"
+    )
+    assert total == (
+        "Total, 2 tables: expiry would free 7 files, 12,445 bytes; 1 orphan file to remove. "
+        "A dry run: nothing was changed (--apply deletes them)."
+    )

@@ -7,13 +7,19 @@ credentials, as DuckDB does. A job that writes holds the writer lock, and is ref
 would write to a warehouse on the read-only list. Each job refuses to start without
 SPARK_ENV_MARKER, which only this runner sets, so it cannot be started around the lock by accident.
 A job prints its result last, as one line: RESULT_PREFIX and a JSON object.
+
+    python -m mini_lakehouse.spark_runtime maintain [--apply] [--older-than ISO_TIME] [--keep N]
+        [--orphans-older-than ISO_TIME] [--tables NS.TABLE[,NS.TABLE...]]
 """
 
+import argparse
 import json
 import os
 import subprocess
+import sys
 from collections.abc import Collection, Mapping, Sequence
 from contextlib import nullcontext
+from datetime import UTC, datetime
 
 from mini_lakehouse.lakehouse import writer_lock
 from mini_lakehouse.settings import REPO_ROOT, ReadOnlyWarehouse, Settings
@@ -192,3 +198,133 @@ def run_spark(
         return parse_result(completed.stdout)
     except SparkJobFailed as err:
         raise SparkJobFailed(str(err), completed.returncode, tail) from err
+
+
+def _utc_iso(moment: datetime) -> str:
+    """`moment` as an ISO time in UTC. A time without a zone is taken as UTC, not as the host's."""
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return moment.astimezone(UTC).isoformat()
+
+
+def maintain(
+    settings: Settings,
+    *,
+    apply: bool = False,
+    older_than: datetime | None = None,
+    keep: int | None = None,
+    orphans_older_than: datetime | None = None,
+    allow_recent_orphans: bool = False,
+    tables: Sequence[str] | None = None,
+) -> dict:
+    """Run spark/jobs/maintenance.py on `settings.warehouse` and return its result.
+
+    Without `apply` it only reports what expiry would free and which orphan files a removal
+    would take, and takes no lock. With `apply` it expires snapshots and removes orphan files,
+    under the writer lock, and is refused on a read-only warehouse. The retention comes from the
+    settings (expire_days, expire_keep, orphan_days); `older_than`, `keep` and
+    `orphans_older_than` change it for this run only. `tables` (`namespace.name`) limits the run
+    to those; none means every table. `allow_recent_orphans` lets an orphan cutoff newer than 24
+    hours through: for the tests and the practice measurement only.
+    """
+    args = ["--expire-days", str(settings.expire_days), "--keep", str(settings.expire_keep)]
+    args += ["--orphan-days", str(settings.orphan_days)]
+    # A one-off value comes after the setting's: the job's argparse keeps the last one.
+    if keep is not None:
+        args += ["--keep", str(keep)]
+    if older_than is not None:
+        args += ["--older-than", _utc_iso(older_than)]
+    if orphans_older_than is not None:
+        args += ["--orphans-older-than", _utc_iso(orphans_older_than)]
+    if allow_recent_orphans:
+        args.append("--allow-recent-orphans")
+    if tables:
+        args += ["--tables", ",".join(tables)]
+    if apply:
+        args.append("--apply")
+    return run_spark(
+        "maintenance.py", args, settings, catalogs={"lake": settings.warehouse}, writes=apply
+    )
+
+
+def _count(number: int, noun: str) -> str:
+    """`1 file`, `2 files`."""
+    return f"{number} {noun}" + ("" if number == 1 else "s")
+
+
+def print_maintenance(result: dict) -> None:
+    """One line per table of a maintenance result, then the total."""
+    applied = result["applied"]
+    frees = "expiry freed" if applied else "expiry would free"
+    removal = "removed" if applied else "to remove"
+    for table in result["tables"]:
+        if applied:
+            snapshots = f"{table['snapshots_before']} -> {table['snapshots_after']} snapshots"
+        else:
+            snapshots = _count(table["snapshots_before"], "snapshot")
+        print(
+            f"{table['table']}: {snapshots}; {frees} {_count(table['predicted_files'], 'file')}, "
+            f"{table['predicted_bytes']:,} bytes; "
+            f"{_count(len(table['orphans']), 'orphan file')} {removal}"
+        )
+    files = sum(table["predicted_files"] for table in result["tables"])
+    size = sum(table["predicted_bytes"] for table in result["tables"])
+    orphans = sum(len(table["orphans"]) for table in result["tables"])
+    note = "" if applied else " A dry run: nothing was changed (--apply deletes them)."
+    print(
+        f"Total, {_count(len(result['tables']), 'table')}: {frees} {_count(files, 'file')}, "
+        f"{size:,} bytes; {_count(orphans, 'orphan file')} {removal}.{note}"
+    )
+
+
+def main(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m mini_lakehouse.spark_runtime",
+        description="Run a Spark job on LAKEHOUSE_WAREHOUSE (default lakehouse).",
+    )
+    jobs = parser.add_subparsers(dest="job", required=True)
+    maintenance = jobs.add_parser(
+        "maintain",
+        description=(
+            "Report what snapshot expiry would free and which orphan files there are; with "
+            "--apply, expire the snapshots and remove the orphan files. The retention comes from "
+            "LAKEHOUSE_EXPIRE_DAYS, LAKEHOUSE_EXPIRE_KEEP and LAKEHOUSE_ORPHAN_DAYS. A time "
+            "without a zone is UTC."
+        ),
+    )
+    maintenance.add_argument(
+        "--apply", action="store_true", help="expire and remove (default: report only)"
+    )
+    maintenance.add_argument(
+        "--older-than",
+        type=datetime.fromisoformat,
+        metavar="ISO_TIME",
+        help="expire snapshots committed before this time, for this run",
+    )
+    maintenance.add_argument(
+        "--keep", type=int, metavar="N", help="never expire the newest N snapshots, for this run"
+    )
+    maintenance.add_argument(
+        "--orphans-older-than",
+        type=datetime.fromisoformat,
+        metavar="ISO_TIME",
+        help="remove orphan files written before this time, at least 24 hours ago, for this run",
+    )
+    maintenance.add_argument(
+        "--tables", metavar="NS.TABLE[,NS.TABLE...]", help="only these tables (default: every one)"
+    )
+    args = parser.parse_args(argv)
+    result = maintain(
+        Settings.from_env(),
+        apply=args.apply,
+        older_than=args.older_than,
+        keep=args.keep,
+        orphans_older_than=args.orphans_older_than,
+        tables=args.tables.split(",") if args.tables else None,
+    )
+    print_maintenance(result)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

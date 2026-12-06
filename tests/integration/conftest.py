@@ -192,3 +192,45 @@ def build(test_settings, *select: str) -> None:
     """Run `dbt build --select <select>` and assert it succeeded; the output shows on failure."""
     result = run_dbt(["build", "--select", *select], test_settings)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def vended_connection(con, table: str) -> tuple[duckdb.DuckDBPyConnection, str]:
+    """A second, catalog-free connection holding the credentials that the catalog vends for
+    `lake.<table>` (`table` is `namespace.name`), and the table's folder as an s3:// URI.
+
+    Built as vended_probe in test_lakehouse.py builds one: the credentials reach this table's
+    folder only. The caller closes the connection.
+    """
+    config, location = con.execute(
+        f"SELECT config, metadata.location::VARCHAR FROM iceberg_load_table_response(lake.{table})"
+    ).fetchone()
+    probe = duckdb.connect()
+    probe.execute("INSTALL httpfs; LOAD httpfs;")
+    probe.execute(f"""
+        CREATE SECRET vended (
+            TYPE s3,
+            KEY_ID '{config["s3.access-key-id"]}',
+            SECRET '{config["s3.secret-access-key"]}',
+            SESSION_TOKEN '{config["s3.session-token"]}',
+            ENDPOINT 'seaweedfs.localhost:8333',
+            URL_STYLE 'path',
+            USE_SSL false,
+            REGION 'local'
+        )
+    """)
+    return probe, location
+
+
+def table_files(con, table: str) -> set[str]:
+    """Every object under the table's folder, as s3:// URIs (`table` is `namespace.name`).
+
+    Listed in the store, not read from the table's metadata, so a file that no metadata
+    references counts too.
+    """
+    probe, location = vended_connection(con, table)
+    try:
+        return {
+            row[0] for row in probe.execute(f"SELECT file FROM glob('{location}/**')").fetchall()
+        }
+    finally:
+        probe.close()

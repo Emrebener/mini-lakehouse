@@ -853,8 +853,15 @@ was found, how, and the task of the plan.
   table with purge. A folder that holds a live location or lies in one is never dead. The reclaim
   refuses a warehouse whose prefix overlaps another warehouse's. The deleted-warehouse mode also
   refuses `lakehouse` and any name that is or overlaps a live warehouse's prefix: a warehouse
-  named `warehouse` would get `lakehouse`'s prefix and see its tables as dead folders.
-  `purge_tables` refuses the main warehouse unless called with `allow_main=True`.
+  named `warehouse` would get `lakehouse`'s prefix and see its tables as dead folders. It checks
+  the name again once it holds the lock, and it leaves alone a warehouse of that name that has
+  another prefix after the creation. `purge_tables` refuses the main warehouse unless called
+  with `allow_main=True`.
+- **Nested namespaces** (Task 4): run. The catalog's `GET .../namespaces` lists only top-level
+  namespaces; `?parent=<name>` lists the children (`test_a_warehouse_with_nested_namespaces_is_refused`).
+  The reclaim reads tables and views of top-level namespaces only, so it refuses a warehouse that
+  has nested ones, whose tables would otherwise look dead. Spark can create them; DuckDB and dbt
+  here do not.
 - **The test session's teardown** (Task 4): `purge_tables`, then `reclaim(apply=True)` for the
   folders of tables that tests dropped with DuckDB, then `delete_warehouse`. The session's folder
   then holds no file; empty directories stay in the filer.

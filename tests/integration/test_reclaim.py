@@ -9,7 +9,7 @@ from mini_lakehouse.reclaim import purge_tables, reclaim_deleted_warehouse, ware
 from mini_lakehouse.settings import Settings
 from tests.support.ghcn_fixture import make_source
 
-from .conftest import create_warehouse, load_raw, management, reset_lake, wait_until, warehouse_id
+from .conftest import create_warehouse, load_raw, reset_lake, wait_until
 
 pytestmark = pytest.mark.integration
 
@@ -133,6 +133,20 @@ def test_a_folder_whose_purge_is_still_queued_counts_as_emptied(own_lake, own_se
     assert reclaim.find_dead(own_settings) == []
 
 
+def test_a_warehouse_with_nested_namespaces_is_refused(own_settings):
+    # The catalog lists a nested namespace only under its parent, so its tables would look dead.
+    catalog.create_namespace(own_settings, "d")
+    catalog.rest(own_settings, "/namespaces", "POST", {"namespace": ["d", "n"]})
+    try:
+        assert catalog.namespaces(own_settings) == ["d"]
+        assert catalog.child_namespaces(own_settings, "d") == [["d", "n"]]
+        with pytest.raises(ValueError, match=r"d\.n"):
+            reclaim.find_dead(own_settings)
+    finally:
+        # A multi-level namespace goes into a path with its levels joined by 0x1F.
+        catalog.rest(own_settings, "/namespaces/d%1Fn", "DELETE")
+
+
 def test_the_catalog_refuses_to_register_a_live_tables_metadata(lake, test_settings):
     lake.execute("CREATE SCHEMA lake.d")
     lake.execute("CREATE TABLE lake.d.live AS SELECT 1 AS x")
@@ -154,8 +168,7 @@ def test_a_deleted_warehouses_folder_is_reclaimed(tmp_path):
         load_raw(con, make_source(tmp_path / "src"))
         reset_lake(con)
         con.close()
-        # DuckDB's drops ask for no purge, so no task holds the deletion back.
-        management(f"/management/v1/warehouse/{warehouse_id(name)}", "DELETE")
+        catalog.delete_warehouse(name)
         assert name not in catalog.warehouse_prefixes()
         held = store.folder_bytes(folder)
         assert held > 0

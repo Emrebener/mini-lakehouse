@@ -102,7 +102,8 @@ def find_dead(settings: Settings) -> list[Folder]:
     A view has a folder too, so a folder is live when a table or a view is there. The folders
     are listed before the tables and views, so one created in between cannot make its own
     folder look dead. Refuses a warehouse whose folder overlaps another warehouse's: that one's
-    tables would look dead from here.
+    tables would look dead from here. Refuses a warehouse with nested namespaces too: the
+    catalog's listing of tables and views reads only top-level ones.
     """
     prefixes = catalog.warehouse_prefixes()
     root = _folder_of(settings.warehouse, prefixes)
@@ -124,6 +125,18 @@ def find_dead(settings: Settings) -> list[Folder]:
         catalog.view_location(settings, namespace, view)
         for namespace, view in catalog.views(settings)
     ]
+    # Read after the tables, so a nested namespace made before the tables were read is seen.
+    nested = [
+        ".".join(levels)
+        for namespace in catalog.namespaces(settings)
+        for levels in catalog.child_namespaces(settings, namespace)
+    ]
+    if nested:
+        raise ValueError(
+            f"Refused: {settings.warehouse} has nested namespaces ({', '.join(nested)}), and "
+            "only top-level ones are read here, so their tables would look dead. Nothing was "
+            "changed."
+        )
     return _dead_under(root, names, [store.to_filer_path(location) for location in live])
 
 
@@ -276,32 +289,45 @@ def _create_warehouse(name: str) -> None:
         ) from None
 
 
+def _refuse_live(name: str) -> None:
+    """ValueError when `name` is the main warehouse, a live warehouse, or is or overlaps a live
+    warehouse's prefix. The main warehouse's prefix is `warehouse`, not its name
+    (scripts/lakekeeper_setup.sh)."""
+    prefixes = catalog.warehouse_prefixes()
+    if name == MAIN_WAREHOUSE or name in prefixes or not dead_prefixes(prefixes.values(), [name]):
+        raise ValueError(
+            f"Refused: {name} is a live warehouse, or the folder of one. Nothing was changed."
+        )
+
+
 def reclaim_deleted_warehouse(name: str, settings: Settings, *, apply: bool) -> list[Folder]:
     """The dead folders under the bucket's top-level folder `name`; with `apply`, reclaimed.
 
     Refuses a name on the read-only list, and one that is a live warehouse or overlaps a live
     warehouse's prefix. Without `apply` it only reads the filer. With it, under the writer lock:
-    creates a warehouse `name` (its prefix is `name`), reclaims its folders as `reclaim` does,
-    and deletes the warehouse again, also when the reclaim fails.
+    refuses such a name again, creates a warehouse `name` (its prefix is `name`), reclaims its
+    folders as `reclaim` does, and deletes the warehouse again, also when the reclaim fails. A
+    warehouse that does not have the prefix `name` after the creation is not its own: it stops
+    and leaves it.
     """
     _refuse_read_only(name, settings)
     if not WAREHOUSE_NAME.fullmatch(name):
         raise ValueError(f"Not a warehouse name (letters, digits, '_' and '-'): {name!r}")
-    prefixes = catalog.warehouse_prefixes()
-    # The main warehouse's prefix is `warehouse`, not its name (scripts/lakekeeper_setup.sh).
-    if name == MAIN_WAREHOUSE or name in prefixes or not dead_prefixes(prefixes.values(), [name]):
-        raise ValueError(
-            f"Refused: {name} is a live warehouse, or the folder of one. Nothing was changed."
-        )
+    _refuse_live(name)
     root = f"{store.BUCKET_ROOT}/{name}"
     if not apply:
         return _dead_under(root, store.entries(root), [])
     target = replace(settings, warehouse=name)
     with writer_lock(settings):
+        # Again: the lock can take minutes, and a warehouse of this name may appear meanwhile.
+        _refuse_live(name)
         _create_warehouse(name)
+        # The setup script exits 0 for a warehouse that exists, so this one may not be ours.
+        if catalog.warehouse_prefixes().get(name) != name:
+            raise RuntimeError(
+                f"The warehouse {name} does not have the prefix {name}; it was left as it is."
+            )
         try:
-            if catalog.warehouse_prefixes().get(name) != name:
-                raise RuntimeError(f"The warehouse {name} was not created with the prefix {name}.")
             emptied = _reclaim(target, timeout=600.0)
         except BaseException:
             with contextlib.suppress(catalog.CatalogError, LookupError):
@@ -311,9 +337,15 @@ def reclaim_deleted_warehouse(name: str, settings: Settings, *, apply: bool) -> 
     return emptied
 
 
-def _report(folders: Sequence[Folder], what: str) -> None:
+def _report(folders: Sequence[Folder], what: str, *, deleted: bool = False) -> None:
+    """One line per folder, then a count and a total. A folder of a deleted warehouse names the
+    option that reclaims it; a table folder without a metadata file is for removal by hand."""
     for folder in folders:
-        note = "" if folder.metadata_file else "  (no metadata file: remove by hand)"
+        if deleted:
+            name = folder.path.rsplit("/", 1)[-1]
+            note = f"  (reclaim it with --deleted-warehouse {name} --apply)"
+        else:
+            note = "" if folder.metadata_file else "  (no metadata file: remove by hand)"
         print(f"{folder.bytes:>15,}  {folder.path}{note}")
     print(f"{len(folders)} {what}, {sum(folder.bytes for folder in folders):,} bytes")
 
@@ -345,7 +377,7 @@ def main(argv: Sequence[str]) -> int:
         parser.error("--list-deleted takes neither --apply nor --deleted-warehouse")
     settings = Settings.from_env()
     if args.list_deleted:
-        _report(find_deleted(), "folders of deleted warehouses")
+        _report(find_deleted(), "folders of deleted warehouses", deleted=True)
         return 0
     verb = "reclaimed" if args.apply else "dead (nothing was changed; --apply reclaims them)"
     for name in args.deleted_warehouse:

@@ -110,8 +110,9 @@ def rest(
 def _pages(settings: Settings, path: str, key: str) -> list:
     """Every item of a listing: the catalog returns pages and a `next-page-token`."""
     items, token = [], None
+    separator = "&" if "?" in path else "?"
     while True:
-        page = rest(settings, path + (f"?pageToken={_quote(token)}" if token else ""))
+        page = rest(settings, path + (f"{separator}pageToken={_quote(token)}" if token else ""))
         items += page[key]
         token = page.get("next-page-token")
         if not token or not page[key]:
@@ -121,6 +122,14 @@ def _pages(settings: Settings, path: str, key: str) -> list:
 def namespaces(settings: Settings) -> list[str]:
     """The warehouse's namespaces. Only top-level ones: DuckDB and dbt create no others."""
     return [levels[0] for levels in _pages(settings, "/namespaces", "namespaces")]
+
+
+def child_namespaces(settings: Settings, namespace: str) -> list[list[str]]:
+    """The namespaces directly under the top-level `namespace`, each as its list of levels.
+
+    `namespaces` lists only the top level; these are the ones it leaves out.
+    """
+    return _pages(settings, f"/namespaces?parent={_quote(namespace)}", "namespaces")
 
 
 def _identifiers(settings: Settings, kind: str) -> list[tuple[str, str]]:

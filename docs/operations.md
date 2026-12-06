@@ -198,7 +198,12 @@ storage key, and reads the bucket only through SeaweedFS's shell (`fs.ls`, `fs.d
   ```
 
   A folder without a metadata file ends with `(no metadata file: remove by hand)`. Folders of
-  0 bytes are not listed: the filer keeps a purged table's empty directories.
+  0 bytes are not listed: the filer keeps a purged table's empty directories. `--list-deleted`
+  prints the same kind of list for deleted warehouses' folders, each line ending with
+  `(reclaim it with --deleted-warehouse <name> --apply)`.
+- **Refused: a warehouse with nested namespaces** (such as `a.b`). The catalog lists a nested
+  namespace only under its parent, and the reclaim reads only top-level namespaces, so the
+  tables in it would look dead. Neither the dry run nor `--apply` goes on.
 - **`--apply`** refuses a warehouse on the read-only list (`LAKEHOUSE_READ_ONLY_WAREHOUSES`,
   default `lakehouse_full`) and holds the writer lock. For each dead folder with a metadata file,
   one at a time, it registers the folder's newest `*.metadata.json` as a table `reclaim.r<n>`,
@@ -212,10 +217,12 @@ storage key, and reads the bucket only through SeaweedFS's shell (`fs.ls`, `fs.d
   the second kind counts as reclaimed once the queued purge has emptied it.
 - **`--deleted-warehouse NAME`** refuses a live warehouse, a name on the read-only list,
   `lakehouse`, and a name that is a live warehouse's prefix or overlaps one (such as `warehouse`):
-  the new warehouse would see that warehouse's tables as dead folders. With `--apply` it creates a
-  warehouse `NAME` as `make warehouse` does (`docker compose run --rm -T lakekeeper-setup NAME`), so
-  its prefix is `NAME/`, reclaims its folders as above, and deletes the warehouse again, also when
-  the reclaim fails. The option takes several names.
+  the new warehouse would see that warehouse's tables as dead folders. With `--apply` it takes the
+  writer lock, checks the name again, creates a warehouse `NAME` as `make warehouse` does
+  (`docker compose run --rm -T lakekeeper-setup NAME`), so its prefix is `NAME/`, reclaims its
+  folders as above, and deletes the warehouse again, also when the reclaim fails. If the
+  warehouse `NAME` then has another prefix, it was not created by the reclaim: it stops and
+  leaves that warehouse alone. The option takes several names.
 
 **Left for removal by hand:**
 

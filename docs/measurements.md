@@ -4,6 +4,8 @@ Numbers from real runs against NOAA's public bucket, taken on 2026-12-02 between
 07:08 UTC, and from checks made on the stack until 07:49 UTC (the section "Checks made while
 writing the docs"; its test-suite counts were taken again on 2026-12-03). Every number below
 comes from a command that was run; anything not measured says so.
+The Spark numbers were taken on 2026-12-06 and have a section of their own:
+[Spark: maintenance, the climate job, and both engines](#spark-maintenance-the-climate-job-and-both-engines-2026-12-06).
 NOAA republishes its yearly files daily, at about 09:00 to 10:00 UTC on the days seen before;
 every run here finished before 09:00. On 2026-12-02 it had not republished by 11:30 UTC (see
 [A real increment](#a-real-increment-not-measured-on-2026-12-02)).
@@ -544,6 +546,197 @@ the running services. The times are pytest's own:
 The first count, on 2026-12-02 at 07:49 UTC, was 56 unit tests in 5.11 s and 51 integration tests
 in 87.33 s; tests were added in the final review.
 
+## Spark: maintenance, the climate job, and both engines (2026-12-06)
+
+Taken on 2026-12-06 between 04:37 and 15:24 UTC, on the same machine as above (AMD Ryzen 7 6800H,
+16 threads, 14.9 GiB RAM, 23 GiB swap, Docker 29.9.3 with Compose 5.7.0), at commit 88a6a86, with
+Spark 4.1.4 and Iceberg 1.12.0 in the image `mini-lakehouse-spark`. The settings were the
+defaults: a 3 GiB container limit, a 1 GiB heap and 2 cores for Spark
+(`LAKEHOUSE_SPARK_MEMORY`, `LAKEHOUSE_SPARK_HEAP`, `LAKEHOUSE_SPARK_CORES`), and 3 GB and 4
+threads for DuckDB.
+
+- **Not a quiet machine.** At the start 4,332 MiB was available and 10,019 MiB of swap was in
+  use.
+- **Storage** was measured as before: `fs.du` of a folder in SeaweedFS's filer for the logical
+  bytes, and `du -sb /data` in the SeaweedFS container for the disk bytes.
+- **Memory** was sampled every 10 seconds: `MemAvailable` and swap from `/proc/meminfo`, and
+  `docker stats --no-stream` for the SeaweedFS and Spark containers. The size of Spark's working
+  files is the container's writable layer from `docker ps -s`, every 20 seconds. Peaks between
+  samples are missed.
+- Nothing here wrote to `lakehouse` or `lakehouse_full`. Afterwards `lakehouse_full` still held
+  3,260,473,317 rows in 10,005,962,245 bytes, and `lakehouse` its 12 tables in 3,238,414,451
+  bytes with the same snapshot counts.
+
+### Maintenance on a practice warehouse
+
+A warehouse `practice` (`make warehouse NAME=practice`), loaded with 2024 to 2026 from NOAA by the
+three `dg launch` commands of `make load` with `LAKEHOUSE_WAREHOUSE=practice` and a Dagster
+instance of its own, then compacted with `make compact ARGS=--all`.
+
+| Step | Time | Logical bytes (`practice/`) | Disk bytes (`/data`) |
+|---|---|---|---|
+| Before | | 0 | 13,475,330,313 |
+| Load: RAW, the reference tables, dbt | 1 min 46 s, 18 s, 2 min 5 s | 1,238,887,878 | 14,714,574,028 |
+| `make compact ARGS=--all` | 1 min 11 s | 2,477,084,507 | 15,952,916,200 |
+| The audit: `make maintain ARGS="--older-than <now> --keep 1"` | 42 s | 2,477,084,507 | 15,953,127,810 |
+| The same with `--apply` | 65 s | 1,249,185,466 | 15,953,145,875 |
+| The whole load again, nothing changed | 2 min 24 s (RAW), 36 s (dbt) | 1,249,185,466 | 15,953,185,748 |
+
+- **The warehouse:** 104,868,718 rows in `raw.ghcn_daily`, 34,944,440 in `fct_daily_weather`,
+  1,365,672 in `fct_station_month`.
+- **The compaction** rewrote the four maintained tables whole: 349,946,636 bytes of
+  `raw.ghcn_daily`, 351,831,488 of `stg_ghcn__observations`, 499,316,997 of `fct_daily_weather`
+  and 26,773,692 of `fct_station_month`. The files it replaced stayed, referenced by the older
+  snapshots.
+- **This is the largest possible effect:** a cutoff of now and one snapshot kept. The applied run
+  also passed the flag that allows orphans newer than 24 hours, through
+  `maintain(..., allow_recent_orphans=True)`: the command line has no such flag.
+- **The audit's prediction** was 6 files and 1,227,868,813 bytes: 3 files of `raw.ghcn_daily`
+  (4 snapshots), and 1 file each of `stg_ghcn__observations`, `fct_daily_weather` and
+  `fct_station_month` (2 snapshots each).
+- **The applied run** reported exactly that as freed, took those four tables to 1 snapshot each,
+  and found no orphan file. The folder shrank by 1,227,899,041 bytes; the 30,228 bytes beyond the
+  prediction are manifests and manifest lists (reasoning: the audit predicts data and delete
+  files only).
+- **Afterwards** DuckDB read all 12 tables with the same row counts, and the whole load, run
+  again, left the newest snapshot of every one of the 12 tables as it was.
+- **Memory:** the Spark container's highest sample over both runs was 1.591 GiB. Over the whole
+  practice run, the host's lowest available memory was 1,030 MiB (during the dbt build of the
+  load) and SeaweedFS's highest sample 3.218 GiB.
+
+### Disk space: the vacuum
+
+The disk bytes did not move with the logical bytes. SeaweedFS keeps objects in volume files of at
+most 1024 MB; a delete marks bytes in a volume as deleted, and the file shrinks only when the
+volume is vacuumed (`volume.list` and `volume.vacuum` in `weed shell`).
+
+| Moment | Volumes with garbage | Disk bytes (`/data`) |
+|---|---|---|
+| After the maintenance | 14: 646,428,445 of 1,080,329,120 bytes deleted (60%); 15: 611,179,941 of 1,074,635,848 (57%) | 15,953,187,311 |
+| After the owner's vacuum of 14 and 15, 04:54 UTC | 14: 432,855,832 bytes; 15: 463,448,888 | 14,694,011,776 |
+| After dropping `practice` with purge, 07:37 UTC | 15: 463,445,194 of 623,893,816 (74%); 16: 774,763,025 of 850,932,648 (91%) | 15,072,443,362 |
+| After SeaweedFS vacuumed 15 and 16 by itself, 07:51 UTC | 15: 163,828,192 bytes; 16: 84,478,512 | 13,846,049,977 (read at 15:23 UTC) |
+
+- **The owner's vacuum** freed 1,259,175,535 bytes on disk. The command needs the shell's lock:
+
+  ```bash
+  printf 'lock\nvolume.vacuum -collection lakehouse -volumeId 14,15\nunlock\n' | docker compose exec -T seaweedfs weed shell
+  ```
+
+  Without `lock` it answers `error: need to run "lock" first to continue` and does nothing.
+- **Dropping `practice`:** `purge_tables` dropped the 12 tables through the catalog with purge in
+  4 s and left no dead folder; the warehouse was then deleted. The folder went from 1,249,185,466
+  bytes to 0.
+- **SeaweedFS also vacuums by itself.** 14 minutes after the drop, its log shows "Vacuum task
+  completed successfully" for volumes 16 and 15, with garbage ratios of 0.91 and 0.74. Nobody ran
+  a command. Whether it would also have taken volumes 14 and 15 in the morning is not known: the
+  owner's vacuum came 9 minutes after those deletes.
+- The disk figures between 04:54 and 15:23 also include what the climate job wrote (below).
+
+### The climate job over the full history
+
+`make warehouse NAME=lakehouse_climate`, then `make climate`: it reads `raw.ghcn_daily` of
+`lakehouse_full` and writes `climate.station_month` and `climate.station_normal` to
+`lakehouse_climate`.
+
+| | First run | Second run, nothing changed |
+|---|---|---|
+| From, to (UTC) | 04:49:42 to 06:10:01 | 06:11:11 to 07:34:18 |
+| Time (`time -v`) | 1 h 20 min 18 s | 1 h 23 min 7 s |
+| `station_month` | 39,185,918 rows inserted, table created | 0 inserted, 0 updated, 0 deleted: nothing written |
+| `station_normal` | 978,101 rows inserted, table created | nothing written |
+| Folder `lakehouse_climate/` | 377,913,526 bytes | 377,913,526 bytes |
+| Spark container, highest sample | 2.036 GiB | 1.895 GiB |
+| Spark's working files, highest sample | 57.9 GB | 56.6 GB |
+
+- **Read:** 3,260,473,317 rows, the source table's `total-records`.
+- **`station_month`:** 132,849 stations, months from 1750-02 to 2026-11, in 265 data files, one
+  per year, 364,003,513 bytes; the smallest file is 3,310 bytes and the largest 4,401,115.
+- **`station_normal`:** 7 data files, 13,850,428 bytes.
+- **After the second run** each table still had one snapshot.
+- **The working files** are Spark's shuffle and checkpoint data, in the container's writable
+  layer on the host's disk. They are removed with the container. The host had 122 GB free before
+  the first run.
+- **Each run outlasted its credentials:** a vended token lives 3,600 s, and both runs took about
+  80 minutes without a storage error. That Iceberg refreshes them was shown on its own in the
+  spike (the Spark design spec, section 6.8); a token's lifetime is under
+  [Vended credentials](#vended-credentials).
+- **The host** during the first run: lowest available memory 1,704 MiB, highest swap in use
+  12,997 MiB, SeaweedFS's highest sample 2.427 GiB.
+
+### The same job in DuckDB
+
+The same two tables as SQL in DuckDB 2.0.1 over `lakehouse_full` (read only), written to Parquet
+files under `.tmp/`, with the defaults of 3 GB and 4 threads.
+
+| Attempt | Result |
+|---|---|
+| One statement for all years | Failed after 1 min 4 s: `Out of Memory Error: could not allocate block of size 256.0 KiB (2.7 GiB/2.7 GiB used)`. The largest process reached 3,157,876 kB, and DuckDB had spilled 12,777,453,456 bytes to `.tmp/`. |
+| One statement, 2 threads | Not measured. It was stopped 2 seconds after its start, when the machine ran low on memory for another reason. |
+| One statement per year (a month never crosses a year), then the normals | 5 min 20 s in all: 39,185,918 station-months in 318 s, the slowest year (2008) in 4.1 s, and 978,101 normals in 1 s. The largest process reached 3,250,760 kB. |
+
+So on this machine, for this job, DuckDB year by year was about 15 times as fast as Spark with 2
+cores and a 1 GiB heap (5 min 20 s against 1 h 20 min 18 s), and DuckDB in one statement did not
+finish at all. Spark was not tried with other settings.
+
+### Spark's tables against DuckDB's
+
+The year-by-year Parquet files compared with the tables in `lakehouse_climate`, by a full join on
+the key, in DuckDB.
+
+- **`station_month`:** 39,185,918 station-months on both sides. Every count and total is equal,
+  and `avg_tmax_c`, `avg_tmin_c` and `total_prcp_mm` are equal bit for bit in every row.
+- **`station_normal`:** 978,101 rows on both sides, with the same keys and the same three year
+  counts. The normals themselves are not bit-equal: 306,170 values of `normal_tmax_c`, 306,316
+  of `normal_tmin_c` and 233,628 of `normal_prcp_mm` differ. The largest absolute difference is
+  4.84e-10.
+  - **Why:** the Spark job rounds each monthly value to 9 decimal places before it averages, so
+    that the result does not depend on the order rows arrive in (`spark/jobs/weather.py`). DuckDB
+    here took a plain average of doubles. For example Spark has -0.032258065 where DuckDB has
+    -0.03225806451612903.
+  - **Relative to the value,** 1,688 normals differ by more than 1e-9 (576 of `normal_tmax_c`,
+    1,112 of `normal_tmin_c`, none of `normal_prcp_mm`): the ones close to 0. The largest
+    relative difference is 1.12e-06.
+
+### The cross-check against dbt on real data
+
+`make climate-check`, from 15:20:26 to 15:22:57 UTC (2 min 31 s): the job's monthly half over
+`lakehouse`'s own RAW (read only) into `climate_check.station_month` of `lakehouse_climate`,
+compared with `lakehouse`'s `marts.fct_station_month`.
+
+- **1,342,863 station-months compared, 0 differ.** The comparison takes counts and the snow total
+  exactly and the three doubles within 1e-9 relative.
+- The Spark container's highest sample was 1.661 GiB. The table it wrote has 3 data files,
+  11,693,241 bytes. `lakehouse_climate/` then held 389,620,453 bytes.
+
+### The Spark image, the test suites and CI
+
+- **The image:** the base image `apache/spark:4.1.4-scala2.13-java21-python3-ubuntu` is
+  2,183,869,270 bytes and took 43 s to pull (2026-12-05). `mini-lakehouse-spark` is
+  2,427,491,004 bytes. With the base image present, a build without cache took 14 s (the two
+  jars 6.7 s, pytest 3.3 s).
+- **The suites on this machine,** 2026-12-06, at commit 88a6a86, pytest's own times:
+  - unit (`make test`): 156 passed in 5.60 s;
+  - in the image (`make test-spark`): 30 passed in 27.23 s, 29 s as a command; the container
+    peaked at 1,225,322,496 bytes;
+  - integration without Spark (`-m "integration and not spark"`): 66 passed in 228.17 s;
+  - integration with Spark (`-m "integration and spark"`): 22 passed in 542.86 s. They start 19
+    Spark containers, one at a time, which used between 176 and 1,517 MiB.
+- **CI,** run 47610432464 on GitHub at commit 88a6a86, 2026-12-06: `unit` 27 s, `integration`
+  4 min 59 s, `spark` 7 min 29 s (each job from its start to its end).
+
+### Not measured on 2026-12-06
+
+- The climate job with other Spark settings (more cores, a larger heap, another number of shuffle
+  partitions), and where its 80 minutes go.
+- DuckDB in one statement with fewer threads or more memory.
+- Maintenance with the default retention on a warehouse that daily refreshes have written to for
+  more than 7 days.
+- Orphan removal on real data: the practice warehouse had no orphan file.
+- Whether SeaweedFS's own vacuum always follows a large delete, and how soon.
+- A Spark task running across the moment its credentials expire, as opposed to a job that runs
+  longer than their lifetime.
+
 ## A real increment: not measured on 2026-12-02
 
 The plan was one `make load` on the main warehouse right after NOAA's daily republish, to apply a
@@ -565,6 +758,7 @@ republish in time.
   one real day above was computed, not applied, and NOAA had not republished by 11:30 UTC on
   2026-12-02, when it was to be run.
 - A dbt build over the full history.
-- A run that outlasts the one-hour storage credentials.
+- A DuckDB run that outlasts the one-hour storage credentials. Two Spark runs did, on
+  2026-12-06 ([the climate job](#the-climate-job-over-the-full-history)).
 - Memory between samples, which were 10 to 13 seconds apart.
 - How much of each load's time is the network to NOAA's bucket and how much is DuckDB.

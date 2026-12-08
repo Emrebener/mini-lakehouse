@@ -148,9 +148,8 @@ with the bucket prefix `NAME/`.
   [development.md](development.md#the-test-warehouse)): the catalog deletes the dropped tables'
   files. Lakekeeper refuses to delete a warehouse while a purge is unfinished (409,
   `WarehouseHasUnfinishedTasks`).
-  [EXERCISES.md](../EXERCISES.md#when-you-are-done) drops its practice warehouse's tables with
-  DuckDB, which asks for no purge, so those files stay in the bucket until they are reclaimed
-  ([Reclaiming dead folders](#reclaiming-dead-folders), `--deleted-warehouse`).
+  [EXERCISES.md](../EXERCISES.md#when-you-are-done) removes its practice warehouse the same way,
+  so it leaves no file in the bucket.
 
 ## Compaction
 

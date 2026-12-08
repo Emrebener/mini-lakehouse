@@ -3,10 +3,11 @@
 Do these in order; each builds on the previous ones. Every exercise says how to check your work.
 Commit any code change after each one, so you can compare and roll back.
 
-Exercises 1 and 7 only read the main warehouse, `lakehouse`. The others write, so they run in a
-practice warehouse of their own (exercise 0): the main one then keeps matching
-`docs/measurements.md`. Nothing in this stack frees storage, so every write adds to the bucket for
-good (README, "Known limitations").
+Exercise 1 only reads the main warehouse, `lakehouse`, and exercises 11 and 12 only read its RAW.
+Everything else writes, so it runs in a practice warehouse of its own (exercise 0): the main one
+then keeps matching `docs/measurements.md`. Writes add to the bucket until Spark's maintenance or
+the reclaim frees them ([README, "Known limitations"](README.md#known-limitations)); exercises 8
+to 10 use both.
 
 The commands use `env NAME=value command`, which works in bash, zsh and fish.
 
@@ -62,8 +63,12 @@ Reads need no lock. Anything that writes from this session goes inside `with wri
 
 In the main warehouse, `raw.ghcn_daily` once held two stray loads (1750, and 1763 to 1793) that
 were removed with one `DELETE` (`docs/measurements.md`, "What stays loaded"). The rows are gone
-from the table, but not from its history. Start `uv run python` without the prefix (this is the
-main warehouse), connect as in exercise 0, and list the table's snapshots:
+from the table, but not from its history. Do this one before you switch on the schedule
+`weekly_spark_maintenance`: once the daily refreshes have given the table 5 snapshots newer than
+the one before the `DELETE`, the default retention expires it for good. That is reasoning from
+the retention settings (7 days, the newest 5 kept), not something seen. Start `uv run python`
+without the prefix (this is the main warehouse), connect as in exercise 0, and list the table's
+snapshots:
 
 ```python
 con.sql(
@@ -247,8 +252,21 @@ warehouse). This was not run during the build, so the times are yours to measure
 
 ## 7. Find the files compaction left behind
 
-`make compact` rewrote `marts.fct_daily_weather` in the main warehouse once, into year partitions
-(`docs/measurements.md`, "Files from before a table was partitioned"). List the files each snapshot
+From here on the exercises use the fixture again, in a fresh practice warehouse. Remove the
+practice warehouse as [When you are done](#when-you-are-done) says, then create and load it again
+with exercise 0's commands, `GHCN_SOURCE_ROOT` back in the prefix (`make_source` writes the
+fixture's 2024 and 2025 afresh), and start a new practice session.
+
+`make compact` rewrote two tables of the main warehouse once, into year partitions, and their
+first builds' files stayed in the store (`docs/measurements.md`, "Files from before a table was
+partitioned"). The practice warehouse's `stg_ghcn__observations` and `fct_daily_weather` come
+from the same first build. Compact them:
+
+```bash
+env LAKEHOUSE_WAREHOUSE=practice make compact
+```
+
+In the practice session, list the snapshots of `marts.fct_daily_weather` and the files each one
 references:
 
 ```python
@@ -261,64 +279,273 @@ con.sql(
 ```
 
 Then list the table's folder in the store itself. Take the part of `file_path` before `/data/`
-and replace `s3://lakehouse` with `/buckets/lakehouse`; for the main warehouse that gives
-`/buckets/lakehouse/warehouse/<table id>`. In SeaweedFS's shell:
+and replace `s3://lakehouse` with `/buckets/lakehouse`; for the practice warehouse that gives
+`/buckets/lakehouse/practice/<table id>`. In SeaweedFS's shell:
 
 ```bash
 docker compose exec seaweedfs weed shell
-> fs.ls -l /buckets/lakehouse/warehouse/<table id>/data
-> fs.du /buckets/lakehouse/warehouse/<table id>
+> fs.ls -l /buckets/lakehouse/practice/<table id>/data
+> fs.du /buckets/lakehouse/practice/<table id>/data
 ```
 
-- **Check:** the current snapshot references three files of about 140 to 180 MB, one per year.
-  The folder also still holds the first build's file, 491,639,730 bytes, which only the first
-  snapshot references. The folder holds about twice what the table reads.
+- **Check:** `make compact` rewrites those two tables, "data files 1 -> 2, ... every file into
+  the default partition spec (1 data file of an older partition spec)", and needs no compaction
+  in the other two. The fact's newer snapshot, a `replace`, references two files of spec 1, one
+  in each year's folder (`obs_date_year=2024`, `obs_date_year=2025`). `data/` still holds the
+  first build's file too, of spec 0, which only the first snapshot, the `append`, references.
+  `fs.du` of `data/` is the sum of all three files' sizes.
 - **Think:** is that file garbage? What happens to `at (version => <first snapshot>)` if it goes?
-  Repeat this in the practice warehouse after exercise 6 and
-  `env LAKEHOUSE_WAREHOUSE=practice make compact` (its folders are under
-  `/buckets/lakehouse/practice/`).
+  In `lakehouse` the same file was 491,639,730 bytes, until an expiry by hand removed it on
+  2026-12-06 (`docs/measurements.md`, "The steps on `lakehouse` and the rest of the bucket"):
+  what did that expiry give up?
 
-## 8. Write the orphan-file cleanup
+## 8. Predict what snapshot expiry frees
 
-The first postponed item that needs code (`docs/postponed.md`, "Snapshot expiry and orphan-file
-cleanup"). Build it test first, like the rest of the project:
+Spark's maintenance expires old snapshots, and Iceberg then deletes the data and delete files
+that only those snapshots referenced. Before anything is deleted, the job's audit predicts those
+files (`docs/architecture.md`, "Snapshot expiry and orphan files"). Make the prediction yourself
+first, in DuckDB, for the largest possible effect: a cutoff of now, and only each table's newest
+snapshot kept.
 
-1. Write an integration test in `tests/integration/test_maintenance.py`'s style: a table in the
-   test warehouse, two inserts, `compact(con, table, force=True)`, then
-   `CALL iceberg_expire_snapshots('<table>', older_than => <now>, retain_last => 1)`. Assert that
-   your function returns exactly the files that only the expired snapshots used. Watch it fail.
-2. Write `orphan_files(con, table)` in `maintenance.py`. It lists the table's folder with the
-   table's own vended credentials (as `vended_probe` in `tests/integration/test_lakehouse.py`
-   does), and subtracts every file that a remaining snapshot references (`iceberg_files(...,
-   snapshot_from_id => ...)` for each row of `iceberg_snapshots`). Start with the files under
-   `data/` and leave metadata files for later.
-3. Add a command that prints what it would delete, with sizes, and deletes nothing. Deleting is a
-   separate, explicit step that names each file.
+1. Take the time now, in UTC, as your cutoff: `date -u +%FT%TZ`.
+2. In the practice session, for each of the 12 tables: which snapshots expire (committed before
+   the cutoff, and not the newest), which files each snapshot references (`iceberg_files` as in
+   exercise 7), and so which files no remaining snapshot references. Write down your list:
+   table, file, bytes.
+3. Run the audit. It only reads:
 
-- **Check:** in the test, deleting the listed files leaves the current rows and every remaining
-  snapshot readable. On the main warehouse, the dry run (it only reads) lists nothing for
-  `fct_daily_weather`: its first snapshot still references the 491,639,730-byte file. Do not
-  expire snapshots there: that gives up its time travel for good. In the practice warehouse,
-  after exercise 7's `make compact`, expire `fct_daily_weather`'s older snapshot: the dry run
-  then lists exactly the file the compaction replaced.
-- **Think:** a commit in flight has written its files but not yet committed them: how do you keep
-  from deleting those (a minimum file age, the writer lock)? Can the table's credentials delete,
-  or only write? The dropped tables of the first, failed load (about 1.17 GB) belong to no table
-  any more: how would a cleanup find them?
+   ```bash
+   env LAKEHOUSE_WAREHOUSE=practice make maintain ARGS="--older-than <cutoff> --keep 1"
+   ```
+
+   It prints one line per table and a total. The files themselves are in the job's result: in
+   the practice session, `from datetime import datetime` and
+   `from mini_lakehouse.spark_runtime import maintain`, then
+   `maintain(settings, older_than=datetime.fromisoformat("<cutoff>"), keep=1)`. Each table's
+   entry has `predicted_paths`.
+4. Apply it, with the same cutoff, and list exercise 7's `data/` again:
+
+   ```bash
+   env LAKEHOUSE_WAREHOUSE=practice make maintain ARGS="--apply --older-than <cutoff> --keep 1"
+   ```
+
+- **Check:** your list and the audit agree: 2 files, the first builds' files of
+  `stg_ghcn__observations` and `fct_daily_weather`. The audit's total, "expiry would free 2
+  files, <bytes> bytes", is the sum of their sizes. `raw.ghcn_daily` has 2 snapshots and frees
+  nothing; every other table has 1. The applied run prints "2 -> 1 snapshots; expiry freed 1
+  file" for those two tables, "2 -> 1 snapshots; expiry freed 0 files" for `raw.ghcn_daily`, and
+  "0 orphan files removed" on every line. Exercise 7's old file is gone from `data/`, and `fs.du`
+  of `data/` fell by exactly its size.
+- **Think:** why did `raw.ghcn_daily`'s older snapshot free nothing? In `lakehouse`, expiring
+  `raw.ghcn_daily`'s older snapshots would free no data file either (Spark spec, section 6.9):
+  what would have to happen first? The job fails if Iceberg deletes another number of files than
+  its audit predicted: when could the two differ (`docs/architecture.md`)?
+
+## 9. Choose a retention, and watch a snapshot stop reading
+
+The default retention expires a snapshot once it is 7 days old, but never one of a table's
+newest 5 (`LAKEHOUSE_EXPIRE_DAYS`, `LAKEHOUSE_EXPIRE_KEEP`). Apply a rule of your own to one
+table. First give `raw.ghcn_daily` two more snapshots: sync exercise 4's changed 2025, then the
+original one, each with the override from exercise 2.
+
+```bash
+uv run python -c "from pathlib import Path; from tests.support.ghcn_fixture import CHANGED_2025, write_year; write_year(Path('.tmp/fixture'), 2025, CHANGED_2025)"
+env LAKEHOUSE_WAREHOUSE=practice GHCN_SOURCE_ROOT=$PWD/.tmp/fixture DAGSTER_HOME=$PWD/.tmp/dagster_practice uv run dg launch --assets raw/ghcn_daily --partition 2025 --config-json '{"resources": {"lakehouse": {"config": {"max_delete_share": 1.0}}}}'
+uv run python -c "from pathlib import Path; from tests.support.ghcn_fixture import BASE, write_year; write_year(Path('.tmp/fixture'), 2025, BASE[2025])"
+env LAKEHOUSE_WAREHOUSE=practice GHCN_SOURCE_ROOT=$PWD/.tmp/fixture DAGSTER_HOME=$PWD/.tmp/dagster_practice uv run dg launch --assets raw/ghcn_daily --partition 2025 --config-json '{"resources": {"lakehouse": {"config": {"max_delete_share": 1.0}}}}'
+```
+
+List the table's snapshots as in exercise 1, and read each one with `at (version => <id>)`: its
+rows, and those with `_deleted_at` null. Then choose a cutoff between the second and the third
+snapshot's `timestamp_ms` (UTC), keep 2, and say beforehand which snapshots that expires. Apply
+it to this table only:
+
+```bash
+env LAKEHOUSE_WAREHOUSE=practice make maintain ARGS="--apply --tables raw.ghcn_daily --older-than <cutoff> --keep 2"
+```
+
+Read the three snapshots again in your open session, and by time as well:
+`at (timestamp => timestamptz '<a moment between the first and the second snapshot>+00')`.
+
+- **Check:** before, the three snapshots hold 10, 11 and 11 rows, of which 10, 9 and 10 are
+  live. The run prints "raw.ghcn_daily: 3 -> 2 snapshots; expiry freed 0 files, 0 bytes; 0
+  orphan files removed". The oldest snapshot then fails with "Could not find snapshot with id
+  <id>", and the moment before the second one with "Could not find snapshot at or before
+  timestamp ...". The second, older than your cutoff too, still reads 11 rows, 9 live.
+- **Think:** which rule kept the second snapshot? Why does the default need both an age and a
+  count? Nothing was freed: what would the oldest snapshot have had to hold alone? In
+  `lakehouse`, which of `raw.ghcn_daily`'s 36 snapshots would the first weekly run after
+  2026-12-09 expire, and could exercise 1 still read the stray loads afterwards?
+
+## 10. Drop a table with DuckDB, and reclaim its folder
+
+DuckDB's `DROP TABLE` asks the catalog for no purge, so a dropped table's folder stays in the
+bucket with every file in it, and no table refers to it any more (`docs/operations.md`,
+"Reclaiming dead folders"). Make one. In the practice session, copy a table, note the copy's
+folder (the part of `file_path` before `/data/`, as in exercise 7), and drop the copy:
+
+```python
+with writer_lock(settings):
+    con.execute("create table lake.marts.my_copy as select * from lake.marts.fct_daily_weather")
+con.sql("select file_path from iceberg_files(lake.marts.my_copy)")
+with writer_lock(settings):
+    con.execute("drop table lake.marts.my_copy")
+```
+
+Look at the folder in SeaweedFS's shell: `fs.ls` of its `data` and `metadata`, and `fs.du` of the
+folder. Then let the reclaim find it, and reclaim it:
+
+```bash
+env LAKEHOUSE_WAREHOUSE=practice make reclaim
+env LAKEHOUSE_WAREHOUSE=practice make reclaim ARGS=--apply
+```
+
+- **Check:** after the drop the folder still holds the data file, a metadata file
+  (`00000-<uuid>.gz.metadata.json`) and two Avro files, a manifest and a manifest list. The dry
+  run lists that one folder with the bytes `fs.du` gave: "1 folders dead (nothing was changed;
+  --apply reclaims them), <bytes> bytes". `--apply` prints "1 folders reclaimed, <bytes> bytes".
+  Then `fs.du` of the folder gives 0, `fs.ls -l` shows only the empty `data` and `metadata`, and
+  the dry run says "0 folders dead".
+- **Think:** the reclaim deletes no file itself: who does, and with which key? Why could it not
+  take the copy's vended credentials and delete the folder? What must it find in the folder, and
+  why does the catalog refuse to register the metadata of a live table (`docs/operations.md`)?
+  Which other commands in this project drop tables with DuckDB?
+
+## 11. Read the climate job's plan, and change its cores and shuffle partitions
+
+The climate job builds monthly figures per station with two groupings in a row: observations
+into station-days, station-days into station-months (`docs/architecture.md`, "The climate job").
+With `ARGS=--explain` it also prints Spark's physical plan of that query, made before the query
+runs. Over the full history the job takes about 80 minutes (`docs/measurements.md`, "The climate
+job over the full history"), so run it on something smaller: `lakehouse`'s RAW, 104,208,592
+rows, which it only reads, into the practice warehouse.
+
+```bash
+env LAKEHOUSE_CLIMATE_SOURCE=lakehouse LAKEHOUSE_CLIMATE_WAREHOUSE=practice make climate ARGS=--explain
+```
+
+Keep both variables in every command of this exercise and the next: without them the job reads
+`lakehouse_full` into `lakehouse_climate`. The first run creates two tables in the practice
+warehouse. The reruns do the same work and write nothing, so time those.
+
+1. In the plan, find the shuffles: the `Exchange` lines. What does each one partition by, and
+   into how many partitions? Which filters reached the scan of RAW?
+2. Time a rerun (`/usr/bin/time -v` before `make`) with the defaults, 2 cores, then with
+   `LAKEHOUSE_SPARK_CORES=1` and with `LAKEHOUSE_SPARK_CORES=4` in the `env` prefix. Watch the
+   container's memory meanwhile, with `docker stats` in another terminal.
+3. On a branch (`git switch -c shuffle`), set Spark's `spark.sql.shuffle.partitions` in the jobs'
+   session (`build_session` in `spark/jobs/session.py`), to 8 and then to 32, and time a rerun
+   with `ARGS=--explain` for each. Switch back (`git switch -`) when you are done.
+
+- **Check:** the first run prints "station_month: 1,342,863 rows; 1,342,863 inserted, 0 updated,
+  0 deleted; created in snapshot <id>": as many station-months as `lakehouse`'s
+  `fct_station_month` holds, while no daily refresh has changed `lakehouse`
+  (`docs/measurements.md`, "The cross-check against dbt on real data"). It prints
+  "station_normal: 0 rows" too: `lakehouse` holds no year of 1991 to 2020. A rerun prints
+  "nothing to write" for both, whatever the settings. The plan has two `Exchange
+  hashpartitioning` lines, the first by `station_id` and `obs_date`, the second by `station_id`
+  and the month (`_groupingexpression`), each into 200 partitions, and into 8 or 32 on your
+  branch. The scan, `BatchScan source.raw.ghcn_daily`, carries the filters on `_deleted_at`,
+  `q_flag` and `element`. The times and the memory are yours to note: they vary from run to run.
+- **Think:** both groupings start with the station: could one shuffle by `station_id` serve
+  both, and what would that cost? Why does each `Exchange` sit between two `HashAggregate`
+  lines? The plan starts with `AdaptiveSparkPlan isFinalPlan=false`: what may Spark still change
+  while the job runs, and what does that do to your setting? The `Source:` line counts more rows
+  than RAW holds: which ones (exercise 1)? DuckDB built the full history about 15 times as fast,
+  year by year (README, "What Spark does here, and what it does not"): where could Spark's time
+  go that DuckDB's does not?
+
+## 12. Lower the memory limit until the job is killed
+
+A Spark job's container has a hard memory limit with no swap, `LAKEHOUSE_SPARK_MEMORY` (default
+3g). The JVM's heap, `LAKEHOUSE_SPARK_HEAP` (1g), is only a part of what counts against it. Rerun
+exercise 11's command with the limit lowered in the `env` prefix: `LAKEHOUSE_SPARK_MEMORY=2g`,
+then `1g`. Never raise it above the default on this machine. Before each run, start Docker's
+event stream in a second terminal, and stop it with Ctrl-C afterwards:
+
+```bash
+docker events --filter event=oom
+```
+
+After a run that failed, read the kernel's log of the last minutes:
+
+```bash
+journalctl -k --since "15 min ago" | grep -i -e "out of memory" -e oom-kill
+```
+
+Then keep the 1g limit and do what the error message suggests: lower the heap, with
+`LAKEHOUSE_SPARK_HEAP=512m` in the prefix too.
+
+- **Check:** at 2g the rerun still prints "nothing to write" for both tables. At 1g it fails
+  early, long before a rerun would end: "SparkJobFailed: climate.py was killed at the container's
+  memory limit of 1g (exit 137). Raise LAKEHOUSE_SPARK_MEMORY, or lower LAKEHOUSE_SPARK_HEAP (now
+  1g) or LAKEHOUSE_SPARK_CORES (now 2)." Docker's stream prints a `container oom` line for the
+  container `mini-lakehouse-spark-run-<id>`. The kernel's log says "Memory cgroup out of memory:
+  Killed process <pid> (java)", with `UID:185`, the image's user `spark`, and names the cgroup
+  `docker-<container id>.scope`. `docker ps -a` lists no Spark container afterwards, and in the
+  practice warehouse `climate.station_month` and `climate.station_normal` still have one
+  snapshot each. With the 512m heap the job runs much longer, and is killed at the same limit all
+  the same: the message now says "(now 512m)".
+- **Think:** exit 137 is 128 + 9, a SIGKILL from the kernel: why does the JVM's own log say
+  nothing about it, and how would a heap too small for the job fail instead? The smaller heap
+  did not save the job: what else in the container uses memory? Why a hard limit with no swap on
+  a desktop rather than letting the job swap (README, "Spark in local mode, one container per
+  job")? What would a kill during the `MERGE` leave in the table (`docs/operations.md`,
+  "Troubleshooting")?
+
+## 13. Add a table of anomalies to the climate job
+
+Add a third table to the climate job, test first: `climate.station_month_anomaly`, one row for
+each row of `station_month` whose station has a normal for that calendar month in
+`station_normal`. Its columns are `station_id`, `month_start`, and the month's difference from
+the normal: `tmax_anomaly_c` (`avg_tmax_c` less `normal_tmax_c`), `tmin_anomaly_c` and
+`prcp_anomaly_mm`, NULL where either side is NULL. Compute it from the two tables as the job has
+just written them, partition it like `station_month`, and write it as the job writes those, so
+that a rerun writes only what changed. `--months-only`, which `make climate-check` uses, leaves
+it out, as it leaves out the normals. Work on a branch.
+
+1. An in-image unit test, in `spark/tests/test_weather.py`, of a pure function in
+   `spark/jobs/weather.py`, on a few rows built in the test, as
+   `test_normals_average_each_calendar_month_over_the_period` does. Watch it fail with
+   `make test-spark`, then write the function.
+2. An integration test in `tests/integration/test_spark_climate.py`, with the module's `built`
+   fixture (the fixture's RAW and dbt's models; normals over 2024 to 2025): the first run, then
+   the changed year, as `test_a_changed_year_is_followed_row_by_row` does, then a rerun with
+   nothing changed. Watch it fail, then add the table to `spark/jobs/climate.py`.
+3. Run `make test-spark`, `make lint` and the module:
+   `uv run pytest -m integration tests/integration/test_spark_climate.py`. Say what the table
+   holds in `docs/architecture.md` ("The climate job"), in the same commit.
+
+- **Check:** the first run prints a third line, "station_month_anomaly: 4 rows; 4 inserted, 0
+  updated, 0 deleted; created in snapshot <id>", and station A's (`ACW00011604`) January 2024 and
+  January 2025 have `tmax_anomaly_c` -0.5 and 0.5. After `CHANGED_2025` is synced, the job
+  reports 0 inserted, 2 updated and 1 deleted for it, 3 rows: A's two Januaries become -0.75 and
+  0.75, and B's (`AE000041196`) January 2025 is gone. The rerun with nothing changed writes no snapshot in any
+  of the three tables. The module's other tests pass unchanged.
+- **Think:** why compute it from the two tables rather than from RAW again? One observation of
+  1995 corrected: which rows of the three tables change, and which data files does the
+  copy-on-write `MERGE` then rewrite? dbt would need tombstones for this table: why does Spark
+  not?
 
 ## When you are done
 
-Drop the practice warehouse's tables and then the warehouse itself (Lakekeeper deletes only an
-empty warehouse), from the practice session:
+Remove the practice warehouse through the catalog, so that it leaves no file in the bucket. From
+the practice session, with nothing else running against the warehouse: drop every table with
+purge, so the catalog deletes its files; reclaim the folders of the tables that were dropped with
+DuckDB (exercise 6's `reset_lake` and exercise 10 drop some); then delete the warehouse, which
+Lakekeeper does only once it is empty.
 
 ```python
-from tests.integration.conftest import management, reset_lake, warehouse_id
+from mini_lakehouse.catalog import delete_warehouse
+from mini_lakehouse.reclaim import purge_tables, reclaim
 
 with writer_lock(settings):
-    reset_lake(con)
-management(f"/management/v1/warehouse/{warehouse_id('practice')}", "DELETE")
+    purge_tables(settings)
+reclaim(settings, apply=True)  # takes the writer lock itself
+delete_warehouse("practice")
 ```
 
-Its files stay in the bucket under `/buckets/lakehouse/practice/`. To remove them, run
-`fs.rm -r /buckets/lakehouse/practice` in SeaweedFS's shell, as a step of its own, after
-checking with `fs.du` what it holds.
+`purge_tables` returns how many tables it dropped, and `reclaim` the folders it emptied. In
+SeaweedFS's shell, `fs.du /buckets/lakehouse/practice` then gives 0: only empty directories are
+left. `make reclaim ARGS=--list-deleted` lists nothing of it. The practice source and Dagster
+instance, `.tmp/fixture` and `.tmp/dagster_practice`, stay on the host until you delete them.

@@ -722,6 +722,49 @@ filer.
   ([The tables after the default load](#the-tables-after-the-default-load)).
 - **`make reclaim ARGS=--list-deleted`**: 120 folders of deleted warehouses, 98,125,044 bytes.
 
+### The steps on `lakehouse` and the rest of the bucket (2026-12-06 to 2026-12-08)
+
+Run on the owner's word, after the dry runs above. They changed `lakehouse` and the bucket for
+good. `lakehouse_full` (10,005,962,245 bytes) and `lakehouse_climate` (389,620,453 bytes) stayed
+as they were.
+
+| Step | When (UTC) | Time | Folder `warehouse/` afterwards | Disk bytes (`/data`) |
+|---|---|---|---|---|
+| Before | 2026-12-06 16:40 | | 3,238,414,451 | 13,846,062,445 |
+| A one-off expiry of two tables | 2026-12-06 18:25 | 51 s | 2,398,838,252 | 13,846,081,062 |
+| The reclaim of `lakehouse`'s dead folders | 2026-12-06 18:26 | 1 min 38 s | 1,233,624,595 | 13,846,164,618 |
+| The reclaim of the deleted warehouses' folders | 2026-12-06 18:28 to 2026-12-08 11:42, in two runs | see below | 1,233,624,595 | 12,098,206,627 |
+
+- **The expiry:** `make maintain ARGS="--apply --keep 1 --older-than 2026-12-06T18:25:23Z --tables
+  marts.fct_daily_weather,staging.stg_ghcn__observations"`. The audit two hours earlier, the same
+  command without `--apply`, predicted 2 files and 839,567,050 bytes. The run freed exactly
+  those: the first build's file of `fct_daily_weather` (491,639,730 bytes) and of
+  `stg_ghcn__observations` (347,927,320 bytes). Both tables went from 2 snapshots to 1, and no
+  orphan file was found. The folder shrank by 839,576,199 bytes; the 9,149 bytes beyond the
+  prediction are manifests and manifest lists (reasoning, as for the practice warehouse).
+- **Afterwards** DuckDB read all 12 tables: 104,208,592 rows in `raw.ghcn_daily`, which kept its
+  36 snapshots, 34,766,636 in `fct_daily_weather` and 1,342,863 in `fct_station_month`. The other
+  eleven tables have 1 snapshot each.
+- **`make reclaim ARGS=--apply`** registered and dropped with purge the 11 dead folders of
+  `lakehouse`: 1,165,213,657 bytes. A dry run afterwards listed none.
+- **The deleted warehouses,** 120 folders (114 named `test_…`, 6 `probe_…`), 98,125,044 bytes:
+  `python -m mini_lakehouse.reclaim --apply --deleted-warehouse <the 120 names>`.
+  - **The first run** was stopped from outside while the machine was short of memory. Its end
+    was not recorded; it was found stopped on 2026-12-07 at 04:12 UTC. By then 17 folders,
+    14,239,531 bytes, were left, and one warehouse, `test_e134ceb1`, existed again with an empty
+    `reclaim` namespace and 25 dead folders (298,107 bytes).
+  - **That warehouse was finished by hand** on 2026-12-08: the empty namespace dropped,
+    `reclaim(settings, apply=True)` on it (25 folders in 147 s), and the warehouse deleted.
+  - **The second run,** 2026-12-08 from 10:04:08 to 11:42:30, took the remaining 17 warehouses,
+    933 table folders, in 1 h 38 min 21 s: about 6 seconds per folder.
+  - **Afterwards** `--list-deleted` listed nothing, the catalog held three warehouses
+    (`lakehouse`, `lakehouse_full`, `lakehouse_climate`), and the bucket held 11,629,207,293
+    bytes, which is exactly the sum of their three folders.
+- **Disk space.** Nobody ran a vacuum. SeaweedFS's log shows its own vacuum of volumes 1 and 3 on
+  2026-12-06 at 18:37, 9 minutes after the reclaim of `lakehouse`'s folders, and of volume 1 again
+  on 2026-12-07 at 00:00, 02:16 and 02:50. The disk bytes were 12,101,285,493 on 2026-12-07 at
+  04:12 and 12,098,206,627 at the end.
+
 ### The Spark image, the test suites and CI
 
 - **The image:** the base image `apache/spark:4.1.4-scala2.13-java21-python3-ubuntu` is

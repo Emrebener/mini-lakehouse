@@ -822,8 +822,10 @@ so a peak between samples is missed.
     Spark containers, one at a time, which used between 176 and 1,517 MiB.
 - **CI,** run 47610432464 on GitHub at commit 88a6a86, 2026-12-06: `unit` 27 s, `integration`
   4 min 59 s, `spark` 7 min 29 s (each job from its start to its end).
-- **The suites again, 2026-12-08,** after the final review's fixes, each run alone on this
-  machine, pytest's own times. The figures above, of 2026-12-06, are the earlier sample.
+- **The suites again, 2026-12-08,** after the final review's fixes, at commit 0f363d4, each run
+  alone on this machine, pytest's own times (all but `make test` ran just before the last edit
+  of that commit, the wording of one refusal message). The figures above, of 2026-12-06, are the
+  earlier sample.
   - unit (`make test`): 173 passed in 6.06 s;
   - in the image (`make test-spark`): 35 passed in 31.85 s;
   - integration without Spark (`-m "integration and not spark"`): 66 passed in 176.49 s;
@@ -833,6 +835,8 @@ so a peak between samples is missed.
 - **The `spark` CI job as tests were added,** each job from its start to its end: 10 min 1 s at
   3f4435b (run 47670795275, 2026-12-06), 10 min 22 s at e44d0b6 (run 48066479003, 2026-12-08)
   and 11 min 42 s at baf1438 (run 48080380214, 2026-12-08), within its 20-minute limit.
+- **CI at commit 0f363d4,** run 48097653258 on GitHub, 2026-12-08: `unit` 23 s, `integration`
+  4 min 45 s, `spark` 9 min 50 s (each job from its start to its end).
 
 ### A test session leaves no file (2026-12-08)
 

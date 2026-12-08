@@ -1037,5 +1037,6 @@ was found, how, and the task of the plan.
   check what one run does, so they need a run of their own; the two larger modules share their
   setup through module-scoped fixtures (`churned`, and since the final review `first_run` in the
   climate module, for the tests that leave RAW as it is). On the measured machine the 25 tests
-  took 543.10 s; on GitHub the `spark` job took 11 min 42 s at baf1438, within its 20 minutes
+  took 543.10 s; on GitHub the `spark` job took 11 min 42 s at baf1438 and 9 min 50 s at
+  0f363d4, within its 20 minutes
   ([measurements](../../measurements.md#the-spark-image-the-test-suites-and-ci)).

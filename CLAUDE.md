@@ -143,7 +143,7 @@ targets use `.dagster_homes/<warehouse>` with a copy of the same `dagster.yaml`.
 | `dbt_project/` | The dbt project: `models/staging/`, `models/marts/`, `macros/`, `tests/generic/`, `dbt_project.yml`, `profiles.yml`, `catalogs.yml` |
 | `tests/unit/`, `tests/integration/` | Offline tests; tests against the services (`conftest.py` has the warehouse fixtures and helpers) |
 | `tests/support/ghcn_fixture.py`, `tests/fixtures/ghcn/` | The NOAA-layout fixture (`BASE`, `CHANGED_2025`) and trimmed real reference files |
-| `scripts/` | `setup_env.sh` (`.env`), `setup_driver.py` (libduckdb and its manifest), `lakekeeper_setup.sh` (bootstrap, warehouses) |
+| `scripts/` | `setup_env.sh` (`.env`), `setup_driver.py` (libduckdb and its manifest), `lakekeeper_setup.sh` (bootstrap, warehouses), `measurements/` (the DuckDB side of the engine comparison in `docs/measurements.md`) |
 | `reference/ghcn_elements.csv` | The element list, synced into `raw.ghcn_elements` |
 | `compose.yaml` | The services; SeaweedFS's IAM file is rendered from `.env` |
 | `Makefile`, `pyproject.toml`, `uv.lock` | Commands; pins, pytest markers, `addopts` and `testpaths`, ruff, `dg` settings |

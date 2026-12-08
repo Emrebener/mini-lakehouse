@@ -670,6 +670,8 @@ volume is vacuumed (`volume.list` and `volume.vacuum` in `weed shell`).
 
 The same two tables as SQL in DuckDB 2.0.1 over `lakehouse_full` (read only), written to Parquet
 files under `.tmp/`, with the defaults of 3 GB and 4 threads.
+The two scripts are `scripts/measurements/duckdb_climate.py` (one statement) and
+`scripts/measurements/duckdb_climate_by_year.py` (one statement per year).
 
 | Attempt | Result |
 |---|---|
@@ -684,7 +686,7 @@ finish at all. Spark was not tried with other settings.
 ### Spark's tables against DuckDB's
 
 The year-by-year Parquet files compared with the tables in `lakehouse_climate`, by a full join on
-the key, in DuckDB.
+the key, in DuckDB (`scripts/measurements/compare_engines.py`).
 
 - **`station_month`:** 39,185,918 station-months on both sides. Every count and total is equal,
   and `avg_tmax_c`, `avg_tmin_c` and `total_prcp_mm` are equal bit for bit in every row.

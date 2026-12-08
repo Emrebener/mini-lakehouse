@@ -620,7 +620,9 @@ the read-only list; the source may be on it.
   table: whether it was created, its rows, the rows inserted, updated and deleted, and the
   snapshot written (null when nothing was). `total-records` counts every row in the data files,
   also one that a delete file removes, so after the sync has corrected rows it is more than the
-  rows the job reads.
+  rows the job reads. With `--explain` the result also holds `plan`, the text that Spark's
+  `explain()` prints for the monthly query before it runs (`explained` in `climate.py`, which
+  captures it).
 
 **The cross-check.** `python -m mini_lakehouse.climate_check` (`make climate-check`) runs the
 job's monthly half over the RAW of `LAKEHOUSE_WAREHOUSE` (default `lakehouse`), into the

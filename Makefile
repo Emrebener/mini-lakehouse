@@ -106,9 +106,10 @@ maintain:
 
 # The climate job: station_month and station_normal from the RAW of LAKEHOUSE_CLIMATE_SOURCE
 # (default lakehouse_full, only read) into LAKEHOUSE_CLIMATE_WAREHOUSE (default
-# lakehouse_climate), writing only what changed, under the writer lock.
+# lakehouse_climate), writing only what changed, under the writer lock. ARGS=--explain also
+# prints Spark's plan of the monthly query.
 climate:
-	uv run python -m mini_lakehouse.spark_runtime climate
+	uv run python -m mini_lakehouse.spark_runtime climate $(ARGS)
 
 # The job's monthly half over LAKEHOUSE_WAREHOUSE's RAW (default lakehouse, only read) into the
 # namespace climate_check of LAKEHOUSE_CLIMATE_WAREHOUSE, compared with LAKEHOUSE_WAREHOUSE's

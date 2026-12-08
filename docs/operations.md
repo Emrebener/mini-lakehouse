@@ -369,6 +369,11 @@ container. Build the image first with `make spark-image`. How the job works:
 
   A table it changed ends with `created in snapshot <id>` or `merged in snapshot <id>`; one it
   left alone ends with `nothing to write`.
+- **Its plan.** `make climate ARGS=--explain` also prints, after those lines, Spark's physical
+  plan of the monthly query from RAW, as `explain()` gives it before the query runs: the scan of
+  `source.raw.ghcn_daily` with the filters it takes, and a shuffle (`Exchange hashpartitioning`)
+  before each of the two groupings, by station-day and by station-month. The job runs as
+  without the flag. [EXERCISES.md](../EXERCISES.md) exercise 11 reads it.
 - **A rerun** writes only what changed since the last one, in one `MERGE` per table. With
   nothing changed it writes no snapshot.
 - **What it costs** over the full history, at the default settings: about 80 minutes (a rerun

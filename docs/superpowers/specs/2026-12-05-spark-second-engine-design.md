@@ -987,3 +987,14 @@ was found, how, and the task of the plan.
 - **The real-data cross-check** (Task 11; section 9.4): run once. `make climate-check` compared
   1,342,863 station-months with `lakehouse`'s `fct_station_month`, and 0 differ
   ([measurements](../../measurements.md#the-cross-check-against-dbt-on-real-data)).
+- **The Spark UI or `explain()`, for the exercises** (Task 13; section 14's open point): the
+  fallback, `explain()`. The climate job takes `--explain` (`make climate ARGS=--explain`) and
+  puts the text that `explain()` prints for the monthly query, before it runs, into its result as
+  `plan`; the runner prints it after the tables' lines. The UI was not chosen: it lives in the
+  job's driver, so it would go with the container when the job ends (`--rm`; there is no event
+  log or history server here), and it would need a published port for the run, where the
+  service publishes none (section 7.2). The plan stays readable after the run, on the fixture as
+  on real data. Run: the plan names `BatchScan source.raw.ghcn_daily` and has two `Exchange
+  hashpartitioning`, one before each grouping
+  (`test_the_plan_of_the_monthly_query_is_in_the_result_when_asked`). `docker compose run` does
+  take `-p` (`--help`, Compose 5.7.0), but the UI route was not built or run.

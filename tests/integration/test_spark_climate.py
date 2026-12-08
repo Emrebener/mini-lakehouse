@@ -141,9 +141,18 @@ def test_a_changed_year_is_followed_row_by_row(
 def test_months_only_into_another_namespace(built, connect_fresh):
     result = built(namespace="climate_check", months_only=True)
     assert list(result["tables"]) == ["station_month"]
+    assert "plan" not in result  # only with explain
     assert connect_fresh().execute(
         "SELECT count(*) FROM lake.climate_check.station_month"
     ).fetchone() == (4,)
+
+
+def test_the_plan_of_the_monthly_query_is_in_the_result_when_asked(built):
+    plan = built(namespace="climate_check", months_only=True, explain=True)["plan"]
+    # RAW read through the catalog `source`, then a shuffle for the station-days and one for the
+    # station-months.
+    assert "BatchScan source.raw.ghcn_daily" in plan
+    assert plan.count("Exchange hashpartitioning") == 2
 
 
 def test_a_source_without_raw_fails_and_writes_nothing(lake, test_settings):

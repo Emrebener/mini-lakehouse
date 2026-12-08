@@ -1,6 +1,7 @@
 """The climate job: monthly figures per station, and their climate normals (Spark spec, section 9).
 
     climate.py --normal-first YEAR --normal-last YEAR [--namespace NAME] [--months-only]
+        [--explain]
 
 It reads RAW, `source.raw.ghcn_daily`, through the catalog `source`, and writes two tables
 through the catalog `lake`:
@@ -19,10 +20,14 @@ because dbt's incremental merge can only insert and update: a gone row is writte
 
 The result: {"job": "climate", "source_rows": ..., "tables": {"station_month": {...},
 "station_normal": {...}}}. Each table's entry has `created`, `rows`, `inserted`, `updated`,
-`deleted` and `snapshot_id`, which is null when nothing was written.
+`deleted` and `snapshot_id`, which is null when nothing was written. With --explain it also has
+`plan`: Spark's physical plan of station_month's query from RAW, as explain() prints it, before
+the query runs.
 """
 
 import argparse
+import contextlib
+import io
 import sys
 
 from pyspark import StorageLevel
@@ -66,14 +71,16 @@ def main(argv: list[str]) -> None:
     args = read_args(argv)
     spark = build_session("climate")
     refuse_missing_source(spark)
-    raw_rows = source_rows(spark)
+    result = {"job": "climate", "source_rows": source_rows(spark)}
+    if args.explain:
+        result["plan"] = explained(monthly(spark))
     spark.sql(f"CREATE NAMESPACE IF NOT EXISTS lake.{args.namespace}")
     tables = {"station_month": write_months(spark, args.namespace)}
     if not args.months_only:
         tables["station_normal"] = write_normals(
             spark, args.namespace, args.normal_first, args.normal_last
         )
-    emit_result({"job": "climate", "source_rows": raw_rows, "tables": tables})
+    emit_result(result | {"tables": tables})
     spark.stop()
 
 
@@ -84,6 +91,7 @@ def read_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--normal-first", type=int, required=True)
     parser.add_argument("--normal-last", type=int, required=True)
     parser.add_argument("--months-only", action="store_true")
+    parser.add_argument("--explain", action="store_true")
     return parser.parse_args(argv)
 
 
@@ -109,10 +117,24 @@ def source_rows(spark: SparkSession) -> int:
     return int(snapshot.summary["total-records"])
 
 
+def monthly(spark: SparkSession) -> DataFrame:
+    """station_month's rows from RAW, as a query not yet run."""
+    return station_months(station_days(valid_observations(spark.table(SOURCE_TABLE))))
+
+
+def explained(df: DataFrame) -> str:
+    """Spark's physical plan of `df`, the text explain() prints, without running the query.
+
+    explain() only prints, so its output is captured here, for the result line.
+    """
+    with contextlib.redirect_stdout(io.StringIO()) as text:
+        df.explain()
+    return text.getvalue().strip()
+
+
 def write_months(spark: SparkSession, namespace: str) -> dict:
     """station_month from RAW: the job's one scan of RAW."""
-    raw = spark.table(SOURCE_TABLE)
-    months = stored(station_months(station_days(valid_observations(raw))))
+    months = stored(monthly(spark))
     return write_changes(
         spark,
         months,

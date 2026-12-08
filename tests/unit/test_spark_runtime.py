@@ -304,3 +304,32 @@ def test_the_climate_cli_prints_the_source_rows_and_a_line_per_table(
         "station_month: 4 rows; 4 inserted, 0 updated, 0 deleted; created in snapshot 123",
         "station_normal: 2 rows; 0 inserted, 0 updated, 0 deleted; nothing to write",
     ]
+
+
+def test_climate_passes_explain_only_when_asked(S, fake_run):
+    fake_run.stdout = 'RESULT {"job": "climate"}\n'
+    climate(S)
+    assert "--explain" not in fake_run.calls[-1].args[0]
+    climate(S, explain=True)
+    assert "--explain" in fake_run.calls[-1].args[0]
+
+
+def test_the_climate_cli_prints_the_plan_after_the_tables(S, fake_run, monkeypatch, capsys):
+    monkeypatch.setattr(spark_runtime.Settings, "from_env", lambda: S)
+    month = {"created": False, "rows": 4, "inserted": 0, "updated": 0, "deleted": 0}
+    result = {
+        "job": "climate",
+        "source_rows": 10,
+        "plan": "== Physical Plan ==\nExchange hashpartitioning(station_id#0, 200)",
+        "tables": {"station_month": month | {"snapshot_id": None}},
+    }
+    fake_run.stdout = "RESULT " + json.dumps(result) + "\n"
+    assert spark_runtime.main(["climate", "--explain"]) == 0
+    assert "--explain" in fake_run.calls[-1].args[0]
+    assert capsys.readouterr().out.splitlines() == [
+        "Source: 10 rows in raw.ghcn_daily (its current snapshot's total-records)",
+        "station_month: 4 rows; 0 inserted, 0 updated, 0 deleted; nothing to write",
+        "The plan of station_month's query, from RAW:",
+        "== Physical Plan ==",
+        "Exchange hashpartitioning(station_id#0, 200)",
+    ]

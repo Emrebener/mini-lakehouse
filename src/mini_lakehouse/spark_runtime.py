@@ -11,7 +11,7 @@ end, or just before a final check that may fail the job, so a failed job's outpu
 
     python -m mini_lakehouse.spark_runtime maintain [--apply] [--older-than ISO_TIME] [--keep N]
         [--orphans-older-than ISO_TIME] [--tables NS.TABLE[,NS.TABLE...]]
-    python -m mini_lakehouse.spark_runtime climate
+    python -m mini_lakehouse.spark_runtime climate [--explain]
 """
 
 import argparse
@@ -257,6 +257,7 @@ def climate(
     namespace: str = "climate",
     normal_period: tuple[int, int] = (1991, 2020),
     months_only: bool = False,
+    explain: bool = False,
 ) -> dict:
     """Run spark/jobs/climate.py and return its result: station_month and station_normal, from
     the RAW of `source` into the namespace `namespace` of `target`.
@@ -265,13 +266,16 @@ def climate(
     reporting off; it may be on the read-only list. `target` defaults to
     settings.climate_warehouse (lakehouse_climate) and is written, so the job holds the writer
     lock and is refused when `target` is on the read-only list. `normal_period` is the first and
-    last year of the normals; `months_only` leaves station_normal out.
+    last year of the normals; `months_only` leaves station_normal out. `explain` adds `plan` to
+    the result: Spark's physical plan of station_month's query from RAW.
     """
     first_year, last_year = normal_period
     args = ["--namespace", namespace]
     args += ["--normal-first", str(first_year), "--normal-last", str(last_year)]
     if months_only:
         args.append("--months-only")
+    if explain:
+        args.append("--explain")
     return run_spark(
         "climate.py",
         args,
@@ -336,13 +340,17 @@ def climate_line(name: str, table: dict) -> str:
 
 
 def print_climate(result: dict) -> None:
-    """The source's row count, then one line per table of a climate result."""
+    """The source's row count, then one line per table of a climate result, then the plan if
+    the result has one."""
     print(
         f"Source: {result['source_rows']:,} rows in raw.ghcn_daily "
         "(its current snapshot's total-records)"
     )
     for name, table in result["tables"].items():
         print(climate_line(name, table))
+    if "plan" in result:
+        print("The plan of station_month's query, from RAW:")
+        print(result["plan"])
 
 
 def main(argv: Sequence[str]) -> int:
@@ -351,7 +359,7 @@ def main(argv: Sequence[str]) -> int:
         description="Run a Spark job in the Compose service spark.",
     )
     jobs = parser.add_subparsers(dest="job", required=True)
-    jobs.add_parser(
+    climate_job = jobs.add_parser(
         "climate",
         description=(
             "Build station_month and station_normal (1991 to 2020) in the namespace climate of "
@@ -359,6 +367,11 @@ def main(argv: Sequence[str]) -> int:
             "LAKEHOUSE_CLIMATE_SOURCE (default lakehouse_full), which is only read. Writes only "
             "what changed, under the writer lock."
         ),
+    )
+    climate_job.add_argument(
+        "--explain",
+        action="store_true",
+        help="also print Spark's physical plan of station_month's query from RAW",
     )
     maintenance = jobs.add_parser(
         "maintain",
@@ -392,7 +405,7 @@ def main(argv: Sequence[str]) -> int:
     )
     args = parser.parse_args(argv)
     if args.job == "climate":
-        print_climate(climate(Settings.from_env()))
+        print_climate(climate(Settings.from_env(), explain=args.explain))
         return 0
     result = maintain(
         Settings.from_env(),

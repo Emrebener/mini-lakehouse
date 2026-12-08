@@ -71,16 +71,28 @@ def differing_station_months(
 
 
 def main(argv: Sequence[str]) -> int:
-    argparse.ArgumentParser(
+    parser = argparse.ArgumentParser(
         prog="python -m mini_lakehouse.climate_check",
         description=(
             "Build station_month from LAKEHOUSE_WAREHOUSE's RAW (read only) into the namespace "
             f"{NAMESPACE} of LAKEHOUSE_CLIMATE_WAREHOUSE, compare it with LAKEHOUSE_WAREHOUSE's "
             "marts.fct_station_month, and exit 1 if any station-month differs."
         ),
-    ).parse_args(argv)
+    )
+    parser.add_argument(
+        "--allow-mass-delete",
+        action="store_true",
+        help="let the run delete more than LAKEHOUSE_MAX_DELETE_SHARE of station_month's rows",
+    )
+    args = parser.parse_args(argv)
     settings = Settings.from_env()
-    climate(settings, source=settings.warehouse, namespace=NAMESPACE, months_only=True)
+    climate(
+        settings,
+        source=settings.warehouse,
+        namespace=NAMESPACE,
+        months_only=True,
+        allow_mass_delete=args.allow_mass_delete,
+    )
     con = connect(settings)
     try:
         attach(con, settings.climate_warehouse, CLIMATE_CATALOG, settings)

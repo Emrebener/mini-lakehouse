@@ -1,7 +1,7 @@
 """The climate job: monthly figures per station, and their climate normals (Spark spec, section 9).
 
-    climate.py --normal-first YEAR --normal-last YEAR [--namespace NAME] [--months-only]
-        [--explain]
+    climate.py --normal-first YEAR --normal-last YEAR --max-delete-share SHARE
+        [--namespace NAME] [--months-only] [--explain] [--allow-mass-delete]
 
 It reads RAW, `source.raw.ghcn_daily`, through the catalog `source`, and writes two tables
 through the catalog `lake`:
@@ -18,6 +18,10 @@ That MERGE deletes a row that is gone, so these tables need no tombstone. The db
 because dbt's incremental merge can only insert and update: a gone row is written as a tombstone
 (`_is_deleted`), which a post-hook then deletes, in a second commit.
 
+A MERGE that would delete more than --max-delete-share of a table's rows is refused, as the sync
+refuses one in RAW: a wrong or truncated source must not empty a table. The job then stops
+before it writes to that table or to a later one. --allow-mass-delete lets it through.
+
 The result: {"job": "climate", "source_rows": ..., "tables": {"station_month": {...},
 "station_normal": {...}}}. Each table's entry has `created`, `rows`, `inserted`, `updated`,
 `deleted` and `snapshot_id`, which is null when nothing was written. With --explain it also has
@@ -29,6 +33,7 @@ import argparse
 import contextlib
 import io
 import sys
+from dataclasses import dataclass
 
 from pyspark import StorageLevel
 from pyspark.sql import Column, DataFrame, SparkSession
@@ -67,31 +72,56 @@ WHEN NOT MATCHED AND NOT s._gone THEN INSERT ({columns}) VALUES ({values})
 """
 
 
+@dataclass(frozen=True)
+class DeleteGuard:
+    """How much of a table's rows one run may delete: more than `max_share` is refused, unless
+    `allow` (--allow-mass-delete). The runner passes the share, LAKEHOUSE_MAX_DELETE_SHARE, the
+    sync's own guard."""
+
+    max_share: float
+    allow: bool = False
+
+    def check(self, table: str, deleted: int, rows: int) -> None:
+        """Stop the job before `table` is written when the change set would delete more than
+        `max_share` of the `rows` it holds."""
+        if self.allow or deleted <= self.max_share * rows:
+            return
+        raise SystemExit(
+            f"Refused: {table}: {deleted:,} of {rows:,} rows would be deleted (guard: "
+            f"{self.max_share:.0%}). Nothing was written to it or to a later table. If the "
+            "source is right, run again with --allow-mass-delete (allow_mass_delete=True in "
+            "climate())."
+        )
+
+
 def main(argv: list[str]) -> None:
     args = read_args(argv)
+    guard = DeleteGuard(args.max_delete_share, args.allow_mass_delete)
     spark = build_session("climate")
     refuse_missing_source(spark)
     result = {"job": "climate", "source_rows": source_rows(spark)}
     if args.explain:
         result["plan"] = explained(monthly(spark))
     spark.sql(f"CREATE NAMESPACE IF NOT EXISTS lake.{args.namespace}")
-    tables = {"station_month": write_months(spark, args.namespace)}
+    tables = {"station_month": write_months(spark, args.namespace, guard)}
     if not args.months_only:
         tables["station_normal"] = write_normals(
-            spark, args.namespace, args.normal_first, args.normal_last
+            spark, args.namespace, args.normal_first, args.normal_last, guard
         )
     emit_result(result | {"tables": tables})
     spark.stop()
 
 
 def read_args(argv: list[str]) -> argparse.Namespace:
-    """The run's arguments. The runner always passes the normal period."""
+    """The run's arguments. The runner always passes the normal period and the share."""
     parser = argparse.ArgumentParser(prog="climate.py")
     parser.add_argument("--namespace", default="climate")
     parser.add_argument("--normal-first", type=int, required=True)
     parser.add_argument("--normal-last", type=int, required=True)
     parser.add_argument("--months-only", action="store_true")
     parser.add_argument("--explain", action="store_true")
+    parser.add_argument("--max-delete-share", type=float, required=True)
+    parser.add_argument("--allow-mass-delete", action="store_true")
     return parser.parse_args(argv)
 
 
@@ -132,7 +162,7 @@ def explained(df: DataFrame) -> str:
     return text.getvalue().strip()
 
 
-def write_months(spark: SparkSession, namespace: str) -> dict:
+def write_months(spark: SparkSession, namespace: str, guard: DeleteGuard) -> dict:
     """station_month from RAW: the job's one scan of RAW."""
     months = stored(monthly(spark))
     return write_changes(
@@ -140,15 +170,18 @@ def write_months(spark: SparkSession, namespace: str) -> dict:
         months,
         f"lake.{namespace}.station_month",
         MONTH_KEYS,
+        guard,
         partition_by=partitioning.years("month_start"),
     )
 
 
-def write_normals(spark: SparkSession, namespace: str, first_year: int, last_year: int) -> dict:
+def write_normals(
+    spark: SparkSession, namespace: str, first_year: int, last_year: int, guard: DeleteGuard
+) -> dict:
     """station_normal from station_month as just written, which is far smaller than RAW."""
     months = spark.table(f"lake.{namespace}.station_month")
     normals = station_normals(months, first_year, last_year)
-    return write_changes(spark, normals, f"lake.{namespace}.station_normal", NORMAL_KEYS)
+    return write_changes(spark, normals, f"lake.{namespace}.station_normal", NORMAL_KEYS, guard)
 
 
 def stored(df: DataFrame) -> DataFrame:
@@ -174,20 +207,24 @@ def write_changes(
     new: DataFrame,
     table: str,
     keys: list[str],
+    guard: DeleteGuard,
     partition_by: Column | None = None,
 ) -> dict:
     """Make `table` hold the rows of `new`, writing only what differs, and say what was written.
 
     A new table is created from `new`. An existing one gets one MERGE of the change set: the new
     rows, the changed ones and the gone ones. With no change there is no MERGE, because an empty
-    MERGE still commits a snapshot (Spark spec, section 19).
+    MERGE still commits a snapshot (Spark spec, section 19). Before the MERGE, `guard` stops the
+    job if the change set deletes too much of the table.
     """
     if not spark.catalog.tableExists(table):
         return create_table(spark, new, table, partition_by)
     change_set = stored(changes(new, spark.table(table), keys))
     counts = count_changes(change_set, spark.table(table), keys)
+    rows = spark.table(table).count()
     if not any(counts.values()):
-        return {"created": False, "rows": spark.table(table).count(), **counts, "snapshot_id": None}
+        return {"created": False, "rows": rows, **counts, "snapshot_id": None}
+    guard.check(table, counts["deleted"], rows)
     merge(spark, change_set, table, keys)
     return {
         "created": False,

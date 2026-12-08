@@ -107,12 +107,13 @@ maintain:
 # The climate job: station_month and station_normal from the RAW of LAKEHOUSE_CLIMATE_SOURCE
 # (default lakehouse_full, only read) into LAKEHOUSE_CLIMATE_WAREHOUSE (default
 # lakehouse_climate), writing only what changed, under the writer lock. ARGS=--explain also
-# prints Spark's plan of the monthly query.
+# prints Spark's plan of the monthly query. A run that would delete more than
+# LAKEHOUSE_MAX_DELETE_SHARE of a table's rows is refused unless ARGS=--allow-mass-delete.
 climate:
 	uv run python -m mini_lakehouse.spark_runtime climate $(ARGS)
 
 # The job's monthly half over LAKEHOUSE_WAREHOUSE's RAW (default lakehouse, only read) into the
 # namespace climate_check of LAKEHOUSE_CLIMATE_WAREHOUSE, compared with LAKEHOUSE_WAREHOUSE's
-# marts.fct_station_month; fails if any station-month differs.
+# marts.fct_station_month; fails if any station-month differs. ARGS=--allow-mass-delete as above.
 climate-check:
-	uv run python -m mini_lakehouse.climate_check
+	uv run python -m mini_lakehouse.climate_check $(ARGS)

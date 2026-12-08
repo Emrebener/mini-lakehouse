@@ -68,8 +68,9 @@ Removing old table versions and the files only they point to.
     no data file yet ([README](../README.md#known-limitations)). It runs once the owner switches
     on the weekly schedule.
   - **Not run:** maintenance with the default retention on a warehouse that daily refreshes have
-    written to for more than 7 days, and orphan removal on real data: it found no orphan file on
-    the practice warehouse, nor in the two tables expired on `lakehouse`
+    written to for more than 7 days.
+  - **Not seen:** orphan removal removing a file on real data. It ran on the practice warehouse
+    and on the two tables expired on `lakehouse`, and found none
     ([measurements](measurements.md#not-measured-on-2026-12-06)).
 - **Why it waited** in the first version: a non-goal (design spec, section 2), and no tool in
   that stack deleted the files.

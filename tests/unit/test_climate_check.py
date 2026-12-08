@@ -116,7 +116,17 @@ def test_main_compares_its_own_namespace_with_dbt_s_month_fact(monkeypatch, caps
     assert climate_check.main([]) == status
 
     # The monthly half of the job, over the RAW of the warehouse whose month fact it is compared with.
-    assert runs == [(settings, {"source": "w1", "namespace": "climate_check", "months_only": True})]
+    assert runs == [
+        (
+            settings,
+            {
+                "source": "w1",
+                "namespace": "climate_check",
+                "months_only": True,
+                "allow_mass_delete": False,
+            },
+        )
+    ]
     attach, compare = con.statements
     assert attach == (
         f"ATTACH 'w2' AS climate (TYPE iceberg, URI '{settings.catalog_uri}', "
@@ -126,3 +136,13 @@ def test_main_compares_its_own_namespace_with_dbt_s_month_fact(monkeypatch, caps
     assert "lake.marts.fct_station_month" in compare
     assert con.closed
     assert capsys.readouterr().out == f"5 station-months compared, {differ} differ\n"
+
+
+def test_main_passes_the_override_of_the_delete_guard(monkeypatch, capsys):
+    settings = dataclasses.replace(Settings.from_env(), warehouse="w1", climate_warehouse="w2")
+    monkeypatch.setattr(climate_check.Settings, "from_env", lambda: settings)
+    runs = []
+    monkeypatch.setattr(climate_check, "climate", lambda s, **kw: runs.append(kw))
+    monkeypatch.setattr(climate_check, "connect", lambda s: FakeConnection(answer=(5, 0)))
+    assert climate_check.main(["--allow-mass-delete"]) == 0
+    assert runs[0]["allow_mass_delete"] is True

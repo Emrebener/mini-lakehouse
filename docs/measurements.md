@@ -765,6 +765,44 @@ as they were.
   on 2026-12-07 at 00:00, 02:16 and 02:50. The disk bytes were 12,101,285,493 on 2026-12-07 at
   04:12 and 12,098,206,627 at the end.
 
+### The memory limit, lowered until the job is killed (2026-12-08)
+
+Run on 2026-12-08 between 12:36 and 14:00 UTC, on the same machine, while writing
+[EXERCISES.md](../EXERCISES.md) exercise 12. The job: the climate job from `lakehouse`'s RAW (only
+read) into a practice warehouse that already held its two tables, so every run was a rerun that
+writes nothing, with 2 cores. Two rounds: the first ran `make climate` with
+`LAKEHOUSE_CLIMATE_SOURCE=lakehouse`, `LAKEHOUSE_CLIMATE_WAREHOUSE=practice` and the settings
+below, timed with `/usr/bin/time`; the second called `climate(...)` from a Python session with
+`dataclasses.replace(settings, ...)`, timed around the call. The Spark container's memory was
+sampled with `docker stats --no-stream` in a loop with a 5-second pause, about every 7 seconds,
+so a peak between samples is missed.
+
+| `LAKEHOUSE_SPARK_MEMORY`, `LAKEHOUSE_SPARK_HEAP` | Result | Time | Highest sample |
+|---|---|---|---|
+| 3g, 1g (the defaults; first round only) | passed, nothing to write | 239.31 s | 1.713 GiB |
+| 2g, 1g | passed, nothing to write, both times | 230.44 s; 226 s | 1.642 GiB; 1.573 GiB |
+| 1g, 1g | killed, all three times | 19.50 s, 20.05 s; 19 s | 533.2 MiB, 565.3 MiB; 478.3 MiB |
+| 1g, 512m | killed, both times | 252.41 s; 249 s | 1023 MiB; 1021 MiB |
+
+- **The runner's error,** each time: `SparkJobFailed: climate.py was killed at the container's
+  memory limit of 1g (exit 137). Raise LAKEHOUSE_SPARK_MEMORY, or lower LAKEHOUSE_SPARK_HEAP (now
+  1g) or LAKEHOUSE_SPARK_CORES (now 2).`, with "(now 512m)" for the smaller heap. These were the
+  project's first kills at the container's limit; before, only the unit test
+  `test_exit_137_is_reported_as_the_memory_limit` covered the message.
+- **The kernel's log** (`journalctl -k`) has one line per kill, five in all: "Memory cgroup out of
+  memory: Killed process <pid> (java)", with an `anon-rss` of 1,004,532 to 1,007,152 kB, `UID:185`,
+  and the container's cgroup, `docker-<container id>.scope`.
+- **Docker's events:** `docker events --filter event=oom`, streaming during the second round's
+  runs, printed one line per kill: `<time> container oom <container id> (..., name=mini-lakehouse-spark-run-<id>, ...)`.
+  A query of a past window (`--since` and `--until`) found the first kill's event at first, and
+  nothing minutes later.
+- **What a kill left:** no Spark container (`docker ps -a`), and the practice warehouse's two
+  tables with one snapshot each.
+- **Where the 512m-heap runs died** is not known: the runner's error carries the job's last
+  lines, and those were start-up lines. That the smaller heap only delayed the kill suggests that
+  memory outside the heap grew past the limit (reasoning, not measured).
+- Each result was seen two or three times, on this machine only.
+
 ### The Spark image, the test suites and CI
 
 - **The image:** the base image `apache/spark:4.1.4-scala2.13-java21-python3-ubuntu` is

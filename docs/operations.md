@@ -85,8 +85,8 @@ runs, and only once switched on in the UI:
   finishes first: the run queue holds this one. On `lakehouse` today the default retention would
   free no data file ([README](../README.md#known-limitations)). The snapshot of `raw.ghcn_daily`
   that [EXERCISES.md](../EXERCISES.md) exercise 1 reads, the last one before the stray loads'
-  `DELETE`, expires once the table has 5 newer ones, which the daily refresh adds, and it is
-  7 days old (reasoning from the rule).
+  `DELETE`, expires once the table has 5 newer snapshots (the `DELETE` and 4 from daily
+  refreshes) and it is 7 days old (reasoning from the rule).
 - **On 1 January**, restart `make dev`. The year partitions are fixed when the code location loads,
   so a `make dev` started in the old year keeps syncing only the last year it knows. The new year
   is skipped with a warning until NOAA publishes files for it.
@@ -293,7 +293,8 @@ storage key, and reads the bucket only through SeaweedFS's shell (`fs.ls`, `fs.d
   warehouse `NAME` then has another prefix, it was not created by the reclaim: it stops and
   leaves that warehouse alone. The option takes several names.
 - **Run on the real bucket** on the owner's word: `lakehouse`'s 11 dead folders in 1 min 38 s,
-  then the 120 folders of deleted warehouses, at about 6 seconds per table folder in them
+  then the 120 folders of deleted warehouses, in two runs; the second, over 17 of them, took
+  about 6 seconds per table folder
   ([measurements](measurements.md#the-steps-on-lakehouse-and-the-rest-of-the-bucket-2026-12-06-to-2026-12-08)).
 
 **Left for removal by hand:**
@@ -418,6 +419,15 @@ container. Build the image first with `make spark-image`. How the job works:
   The same holds for `climate_check.station_month`.
 - **A source without RAW** stops the job before it writes anything: `Refused: there is no table
   source.raw.ghcn_daily to read. ...`.
+- **A source that would empty a table** stops it too, as the sync's guard does in RAW. Before
+  each `MERGE`, the job counts the rows the change set deletes. More than
+  `LAKEHOUSE_MAX_DELETE_SHARE` (default 5%) of the table's rows stops it, before it writes to that
+  table or to a later one: `Refused: <table>: <n> of <m> rows would be deleted (guard: 5%).
+  Nothing was written to it or to a later table. ...`. Check the source warehouse first: with
+  `LAKEHOUSE_CLIMATE_SOURCE=lakehouse` and the default target, the job would replace the full
+  history's months with 2024 to 2026's (reasoning, not run). If the deletions are real, run once with
+  `ARGS=--allow-mass-delete` (`make climate` and `make climate-check`), or
+  `climate(..., allow_mass_delete=True)`.
 
 **The cross-check.** `python -m mini_lakehouse.climate_check` runs the job's monthly half over
 the RAW of `LAKEHOUSE_WAREHOUSE` (default `lakehouse`, only read) into the namespace
@@ -455,7 +465,7 @@ Prefix a command with `env NAME=value` to change one.
 | `LAKEHOUSE_MEMORY_LIMIT` | `3GB` | DuckDB's memory limit, in Python and in dbt |
 | `LAKEHOUSE_THREADS` | `4` | DuckDB's threads, in Python and in dbt. At 3GB, 6 threads ran dbt's `unique` test on `fct_daily_weather` out of memory in 3 of 4 runs ([measurements](measurements.md#why-the-dbt-build-ran-out-of-memory-and-the-fix)). |
 | `LAKEHOUSE_LOCK_PATH` | `.lakehouse.lock` in the repository | The writer lock file |
-| `LAKEHOUSE_MAX_DELETE_SHARE` | `0.05` | The sync's guard: the largest share of a scope's live rows one sync may mark deleted |
+| `LAKEHOUSE_MAX_DELETE_SHARE` | `0.05` | The sync's guard: the largest share of a scope's live rows one sync may mark deleted. The climate job's guard too: the largest share of a table's rows one run may delete ([The climate job](#the-climate-job)). |
 | `LAKEHOUSE_COMPACT_DELETE_SHARE` | `0.10` | A partition needs compaction when its position-delete rows reach this share of its data rows |
 | `LAKEHOUSE_COMPACT_DELETE_FILES` | `100` | ... or when it holds this many delete files |
 | `LAKEHOUSE_COMPACT_SMALL_FILES` | `100` | ... or more than this many data files under 16 MiB |
@@ -626,8 +636,9 @@ echo "fs.ls /buckets/lakehouse" | docker compose exec -T seaweedfs weed shell   
 | `make backfill-all` prints "Not loading the full history into `lakehouse`, the main warehouse." | The main warehouse is refused by default | Use `WAREHOUSE=<second warehouse>`, or `ARGS=--into-main` if you mean it. |
 | `Binder Error: Table "<model>" does not have a column with name "<column>"` in a dbt build | A column was added to an incremental model | `uv run python -m mini_lakehouse.dbt_runtime build --full-refresh --select <model>+` ([dbt.md](dbt.md#adding-a-column-to-a-model)) |
 | `make up` fails, or the services are unhealthy | A service did not start | `docker compose ps` and `docker compose logs --tail 200 <service>`. `make down` then `make up` restarts them; the volumes stay. |
-| `SparkJobFailed: <job>.py was killed at the container's memory limit of 3g (exit 137). Raise LAKEHOUSE_SPARK_MEMORY, ...` (not retried) | The Spark container reached its memory limit and the kernel killed it | Raise `LAKEHOUSE_SPARK_MEMORY`, or lower `LAKEHOUSE_SPARK_HEAP` or `LAKEHOUSE_SPARK_CORES` ([Settings](#settings)), check the host's free memory, and run again. What a killed run leaves behind is reasoning, never seen: Iceberg commits a table's expiry before it deletes the files, so a table whose expiry had committed is correct, and the files not yet deleted are orphans, which a later run removes once they are old enough. The climate job writes each table in one commit, so a killed run leaves each at its last snapshot. |
+| `SparkJobFailed: <job>.py was killed at the container's memory limit of 3g (exit 137). Raise LAKEHOUSE_SPARK_MEMORY, ...` (not retried) | The Spark container reached its memory limit and the kernel killed it | Raise `LAKEHOUSE_SPARK_MEMORY`, or lower `LAKEHOUSE_SPARK_HEAP` or `LAKEHOUSE_SPARK_CORES` ([Settings](#settings)), check the host's free memory, and run again. Killed climate-job reruns, seen on 2026-12-08 at a 1g limit, left no container and both tables at their last snapshot ([measurements](measurements.md#the-memory-limit-lowered-until-the-job-is-killed-2026-12-08)). The rest is reasoning, not seen: Iceberg commits a table's expiry before it deletes the files, so a table whose expiry had committed is correct, and the files not yet deleted are orphans, which a later run removes once they are old enough. The climate job writes each table in one commit, so a run killed during a `MERGE` leaves that table at its last snapshot. |
 | `Refused: the orphan cutoff <time> is less than 24 hours ago. ...` from `make maintain` | `--orphans-older-than`, or `LAKEHOUSE_ORPHAN_DAYS=0`, gave a cutoff less than 24 hours ago | Nothing was done. Give a cutoff at least a day ago: a file that a write still in progress has not committed yet would look like an orphan. |
+| `Refused: <table>: <n> of <m> rows would be deleted (guard: <share>). Nothing was written to it or to a later table. ...` from `make climate` or `make climate-check` (`SparkJobFailed`) | The change set of that table would delete more than `LAKEHOUSE_MAX_DELETE_SHARE` of its rows: most likely a wrong source warehouse (`LAKEHOUSE_CLIMATE_SOURCE`, or for the check `LAKEHOUSE_WAREHOUSE`) or a wrong target (`LAKEHOUSE_CLIMATE_WAREHOUSE`), or a source that lost rows | Nothing was written to that table, nor to a later one; an earlier table of the same run may have been merged. Check both warehouses and the source's rows. If the deletions are real, run again with `ARGS=--allow-mass-delete`, or `allow_mass_delete=True` in `climate()` ([The climate job](#the-climate-job)). |
 | `Refused: there is no table source.raw.ghcn_daily to read. ...` from `make climate` or `make climate-check` | The warehouse read as the source (`LAKEHOUSE_CLIMATE_SOURCE`; for the check, `LAKEHOUSE_WAREHOUSE`) has no `raw.ghcn_daily` | Nothing was written. Check the setting, and that the warehouse is loaded. |
 | `make climate-check` prints `<n> station-months compared, <n> differ` with a non-zero count, and exits 1 | Spark's months come from RAW as it is now, and dbt's `fct_station_month` from RAW as of the last dbt build. So the check also fails when the marts lag RAW: a sync committed after the last successful dbt build. Otherwise the two engines' rules disagree. | First make sure dbt is up to date: in the Dagster UI, or with the watermark query in [Looking inside the lakehouse](#looking-inside-the-lakehouse), see whether a sync committed after the last successful build. If so, build dbt and run the check again. On `lakehouse` that is a write, for the owner to decide. If it still fails, compare the two tables row by row in DuckDB: attach `lakehouse_climate` next to `lake` with `lakehouse.attach`, and look for the station-months that `climate_check.compare_station_months` counts. |
 | `make climate` or `make climate-check` fails with `SparkJobFailed` and an error from the catalog, with no `Refused:` message of the project's own. Expected, not run. | The warehouse it writes to (`LAKEHOUSE_CLIMATE_WAREHOUSE`, default `lakehouse_climate`) does not exist | `make warehouse NAME=lakehouse_climate`, then run again. Nothing should have been written: the job's first statement on that warehouse creates the namespace (reasoning from the job's order). |

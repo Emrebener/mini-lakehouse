@@ -1,8 +1,11 @@
 """The climate job on the fixture: Spark's station_month against dbt's fct_station_month, a rerun
-that writes nothing, a changed year followed row by row, and the refusal without RAW.
+that writes nothing, a changed year followed row by row, the refusal without RAW, and the
+refusal of a source that would empty a table.
 
 Source and target are both the test warehouse. Each `climate` call is a Spark run of about 30 s.
 """
+
+import dataclasses
 
 import pytest
 
@@ -153,6 +156,33 @@ def test_the_plan_of_the_monthly_query_is_in_the_result_when_asked(built):
     # station-months.
     assert "BatchScan source.raw.ghcn_daily" in plan
     assert plan.count("Exchange hashpartitioning") == 2
+
+
+def test_a_source_that_would_empty_a_table_is_refused_unless_allowed(
+    built, lake, test_settings, connect_fresh
+):
+    built()
+    heads = [latest_snapshot_id(connect_fresh(), t) for t in (MONTH, NORMAL)]
+    # A source that lost 2024, as a wrong or truncated one might: half the station-months go.
+    lake.execute("DELETE FROM lake.raw.ghcn_daily WHERE obs_date < DATE '2025-01-01'")
+    # The session's settings allow any share, for the sync tests; this test uses the default.
+    guarded = dataclasses.replace(test_settings, max_delete_share=0.05)
+
+    def run(**kw):
+        return climate(
+            guarded,
+            source=guarded.warehouse,
+            target=guarded.warehouse,
+            normal_period=(2024, 2025),
+            **kw,
+        )
+
+    refused = r"Refused: lake\.climate\.station_month: 2 of 4 rows would be deleted \(guard: 5%\)"
+    with pytest.raises(SparkJobFailed, match=refused):
+        run()
+    assert [latest_snapshot_id(connect_fresh(), t) for t in (MONTH, NORMAL)] == heads
+    month = run(allow_mass_delete=True)["tables"]["station_month"]
+    assert (month["deleted"], month["rows"]) == (2, 2)
 
 
 def test_a_source_without_raw_fails_and_writes_nothing(lake, test_settings):

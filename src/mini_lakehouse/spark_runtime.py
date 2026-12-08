@@ -11,7 +11,7 @@ end, or just before a final check that may fail the job, so a failed job's outpu
 
     python -m mini_lakehouse.spark_runtime maintain [--apply] [--older-than ISO_TIME] [--keep N]
         [--orphans-older-than ISO_TIME] [--tables NS.TABLE[,NS.TABLE...]]
-    python -m mini_lakehouse.spark_runtime climate [--explain]
+    python -m mini_lakehouse.spark_runtime climate [--explain] [--allow-mass-delete]
 """
 
 import argparse
@@ -258,6 +258,7 @@ def climate(
     normal_period: tuple[int, int] = (1991, 2020),
     months_only: bool = False,
     explain: bool = False,
+    allow_mass_delete: bool = False,
 ) -> dict:
     """Run spark/jobs/climate.py and return its result: station_month and station_normal, from
     the RAW of `source` into the namespace `namespace` of `target`.
@@ -267,7 +268,9 @@ def climate(
     settings.climate_warehouse (lakehouse_climate) and is written, so the job holds the writer
     lock and is refused when `target` is on the read-only list. `normal_period` is the first and
     last year of the normals; `months_only` leaves station_normal out. `explain` adds `plan` to
-    the result: Spark's physical plan of station_month's query from RAW.
+    the result: Spark's physical plan of station_month's query from RAW. The job refuses to
+    delete more than settings.max_delete_share of a table's rows, as the sync does, unless
+    `allow_mass_delete`.
     """
     first_year, last_year = normal_period
     args = ["--namespace", namespace]
@@ -276,6 +279,9 @@ def climate(
         args.append("--months-only")
     if explain:
         args.append("--explain")
+    args += ["--max-delete-share", str(settings.max_delete_share)]
+    if allow_mass_delete:
+        args.append("--allow-mass-delete")
     return run_spark(
         "climate.py",
         args,
@@ -373,6 +379,11 @@ def main(argv: Sequence[str]) -> int:
         action="store_true",
         help="also print Spark's physical plan of station_month's query from RAW",
     )
+    climate_job.add_argument(
+        "--allow-mass-delete",
+        action="store_true",
+        help="let a run delete more than LAKEHOUSE_MAX_DELETE_SHARE of a table's rows",
+    )
     maintenance = jobs.add_parser(
         "maintain",
         description=(
@@ -405,7 +416,13 @@ def main(argv: Sequence[str]) -> int:
     )
     args = parser.parse_args(argv)
     if args.job == "climate":
-        print_climate(climate(Settings.from_env(), explain=args.explain))
+        print_climate(
+            climate(
+                Settings.from_env(),
+                explain=args.explain,
+                allow_mass_delete=args.allow_mass_delete,
+            )
+        )
         return 0
     result = maintain(
         Settings.from_env(),

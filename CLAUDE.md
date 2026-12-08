@@ -111,7 +111,8 @@ make maintain              # Spark: what snapshot expiry would free, and the orp
                            # ARGS=--apply expires and removes; ARGS="--keep 1 --tables ns.t" for one run
 make climate               # Spark: station_month and station_normal from lakehouse_full's RAW into
                            # lakehouse_climate, writing only what changed; ARGS=--explain also
-                           # prints Spark's plan of the monthly query
+                           # prints Spark's plan of the monthly query; refuses to delete more than
+                           # LAKEHOUSE_MAX_DELETE_SHARE of a table unless ARGS=--allow-mass-delete
 make climate-check         # Spark's months from lakehouse's RAW into lakehouse_climate's namespace
                            # climate_check, compared with lakehouse's fct_station_month
 uv run python -m mini_lakehouse.dbt_runtime build --select stg_ghcn__stations   # dbt, done right

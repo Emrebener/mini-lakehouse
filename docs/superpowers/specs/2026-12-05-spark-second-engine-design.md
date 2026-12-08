@@ -993,8 +993,23 @@ was found, how, and the task of the plan.
   `plan`; the runner prints it after the tables' lines. The UI was not chosen: it lives in the
   job's driver, so it would go with the container when the job ends (`--rm`; there is no event
   log or history server here), and it would need a published port for the run, where the
-  service publishes none (section 7.2). The plan stays readable after the run, on the fixture as
+  service publishes none (section 7.2). It would need a code change too: `build_session` turns
+  the UI off (`spark.ui.enabled` false, `spark/jobs/session.py`). The plan stays readable after the run, on the fixture as
   on real data. Run: the plan names `BatchScan source.raw.ghcn_daily` and has two `Exchange
   hashpartitioning`, one before each grouping
   (`test_the_plan_of_the_monthly_query_is_in_the_result_when_asked`). `docker compose run` does
   take `-p` (`--help`, Compose 5.7.0), but the UI route was not built or run.
+- **A guard on the climate job's deletions** (Task 13; adds to section 9.3): added during the
+  build, after the task review showed that a wrong source could empty the climate tables. The
+  `MERGE` deletes every row that the new result no longer has, so a run from `lakehouse`'s RAW
+  into `lakehouse_climate`'s `climate` namespace, with one setting forgotten, would have deleted
+  most of `station_month` and all of `station_normal` (reasoning from the `MERGE`, not run).
+  The first design spec's principle for the sync, "a truncated source file must not empty a
+  table", now holds for the job too: before each `MERGE`, `DeleteGuard.check` stops the job when
+  the change set would delete more than `LAKEHOUSE_MAX_DELETE_SHARE` (the sync's share, default
+  0.05) of the table's rows, before it writes to that table or to a later one. The runner passes
+  the share; `--allow-mass-delete` (`allow_mass_delete=True` in `climate()`, and on both CLIs)
+  lets a run through, as the sync's `allow_mass_delete` does
+  (`test_a_source_that_would_empty_a_table_is_refused_unless_allowed`). The integration tests'
+  settings already allow any share for the sync, so the changed-year test (1 of 4 rows deleted)
+  passes unchanged; the new test lowers the share to the default.

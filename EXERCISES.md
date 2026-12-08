@@ -61,14 +61,14 @@ Reads need no lock. Anything that writes from this session goes inside `with wri
 
 ## 1. Read a table as it was before a change
 
-In the main warehouse, `raw.ghcn_daily` once held two stray loads (1750, and 1763 to 1793) that
-were removed with one `DELETE` (`docs/measurements.md`, "What stays loaded"). The rows are gone
-from the table, but not from its history. Do this one before you switch on the schedule
-`weekly_spark_maintenance`: once the daily refreshes have given the table 5 snapshots newer than
-the one before the `DELETE`, the default retention expires it for good. That is reasoning from
-the retention settings (7 days, the newest 5 kept), not something seen. Start `uv run python`
-without the prefix (this is the main warehouse), connect as in exercise 0, and list the table's
-snapshots:
+In the main warehouse, `raw.ghcn_daily` once held two stray loads (1750, and 1763 to 1793) that were
+removed with one `DELETE` (`docs/measurements.md`, "What stays loaded"). The rows are gone from the
+table, but not from its history. Do this one before you switch on the schedule
+`weekly_spark_maintenance`: once the table has 5 snapshots newer than the one before the `DELETE`
+(the `DELETE` and 4 from daily refreshes), the default retention expires it for good. That is
+reasoning from the retention settings (7 days, the newest 5 kept), not something seen. Start
+`uv run python` without the prefix (this is the main warehouse), connect as in exercise 0, and list
+the table's snapshots:
 
 ```python
 con.sql(
@@ -312,27 +312,33 @@ snapshot kept.
    the cutoff, and not the newest), which files each snapshot references (`iceberg_files` as in
    exercise 7), and so which files no remaining snapshot references. Write down your list:
    table, file, bytes.
-3. Run the audit. It only reads:
+3. Run the audit from the practice session. It only reads, and takes no lock:
 
-   ```bash
-   env LAKEHOUSE_WAREHOUSE=practice make maintain ARGS="--older-than <cutoff> --keep 1"
+   ```python
+   from datetime import datetime
+   from mini_lakehouse.spark_runtime import maintain, print_maintenance
+
+   cutoff = datetime.fromisoformat("<cutoff>")
+   audit = maintain(settings, older_than=cutoff, keep=1)
+   print_maintenance(audit)
    ```
 
-   It prints one line per table and a total. The files themselves are in the job's result: in
-   the practice session, `from datetime import datetime` and
-   `from mini_lakehouse.spark_runtime import maintain`, then
-   `maintain(settings, older_than=datetime.fromisoformat("<cutoff>"), keep=1)`. Each table's
-   entry has `predicted_paths`.
-4. Apply it, with the same cutoff, and list exercise 7's `data/` again:
+   It prints one line per table and a total, as `make maintain` does. Each table's entry in
+   `audit["tables"]` also lists the files themselves, `predicted_paths`.
+4. Apply it, with the same cutoff, and list exercise 7's `data/` again. Call it outside any
+   `with writer_lock(settings):`, since the runner takes the lock itself:
 
-   ```bash
-   env LAKEHOUSE_WAREHOUSE=practice make maintain ARGS="--apply --older-than <cutoff> --keep 1"
+   ```python
+   print_maintenance(maintain(settings, apply=True, older_than=cutoff, keep=1))
    ```
+
+   Run it from this session, where `settings` names the practice warehouse: `make maintain
+   ARGS=--apply` without the prefix would expire `lakehouse`'s snapshots, exercise 1's too.
 
 - **Check:** your list and the audit agree: 2 files, the first builds' files of
   `stg_ghcn__observations` and `fct_daily_weather`. The audit's total, "expiry would free 2
   files, <bytes> bytes", is the sum of their sizes. `raw.ghcn_daily` has 2 snapshots and frees
-  nothing; every other table has 1. The applied run prints "2 -> 1 snapshots; expiry freed 1
+  nothing; the other nine tables have 1. The applied run prints "2 -> 1 snapshots; expiry freed 1
   file" for those two tables, "2 -> 1 snapshots; expiry freed 0 files" for `raw.ghcn_daily`, and
   "0 orphan files removed" on every line. Exercise 7's old file is gone from `data/`, and `fs.du`
   of `data/` fell by exactly its size.
@@ -358,10 +364,17 @@ env LAKEHOUSE_WAREHOUSE=practice GHCN_SOURCE_ROOT=$PWD/.tmp/fixture DAGSTER_HOME
 List the table's snapshots as in exercise 1, and read each one with `at (version => <id>)`: its
 rows, and those with `_deleted_at` null. Then choose a cutoff between the second and the third
 snapshot's `timestamp_ms` (UTC), keep 2, and say beforehand which snapshots that expires. Apply
-it to this table only:
+it to this table only, from the practice session, as in exercise 8:
 
-```bash
-env LAKEHOUSE_WAREHOUSE=practice make maintain ARGS="--apply --tables raw.ghcn_daily --older-than <cutoff> --keep 2"
+```python
+result = maintain(
+    settings,
+    apply=True,
+    tables=["raw.ghcn_daily"],
+    older_than=datetime.fromisoformat("<cutoff>"),
+    keep=2,
+)
+print_maintenance(result)
 ```
 
 Read the three snapshots again in your open session, and by time as well:
@@ -415,38 +428,52 @@ env LAKEHOUSE_WAREHOUSE=practice make reclaim ARGS=--apply
 
 The climate job builds monthly figures per station with two groupings in a row: observations
 into station-days, station-days into station-months (`docs/architecture.md`, "The climate job").
-With `ARGS=--explain` it also prints Spark's physical plan of that query, made before the query
+With `explain=True` it also prints Spark's physical plan of that query, made before the query
 runs. Over the full history the job takes about 80 minutes (`docs/measurements.md`, "The climate
 job over the full history"), so run it on something smaller: `lakehouse`'s RAW, 104,208,592
-rows, which it only reads, into the practice warehouse.
+rows, which it only reads, into the practice warehouse. Run it from the practice session, where
+`settings` names the practice warehouse as the target, and outside any
+`with writer_lock(settings):`, since the runner takes the lock itself:
 
-```bash
-env LAKEHOUSE_CLIMATE_SOURCE=lakehouse LAKEHOUSE_CLIMATE_WAREHOUSE=practice make climate ARGS=--explain
+```python
+import dataclasses
+import time
+from mini_lakehouse.spark_runtime import climate, print_climate
+
+
+def run(s=settings, **kw):
+    start = time.monotonic()
+    print_climate(climate(s, source="lakehouse", target=settings.warehouse, **kw))
+    print(f"{time.monotonic() - start:.0f} s")
+
+
+run(explain=True)
 ```
 
-Keep both variables in every command of this exercise and the next: without them the job reads
-`lakehouse_full` into `lakehouse_climate`. The first run creates two tables in the practice
-warehouse. The reruns do the same work and write nothing, so time those.
+The first run creates two tables in the practice warehouse. The reruns do the same work and
+write nothing, so time those.
 
 1. In the plan, find the shuffles: the `Exchange` lines. What does each one partition by, and
    into how many partitions? Which filters reached the scan of RAW?
-2. Time a rerun (`/usr/bin/time -v` before `make`) with the defaults, 2 cores, then with
-   `LAKEHOUSE_SPARK_CORES=1` and with `LAKEHOUSE_SPARK_CORES=4` in the `env` prefix. Watch the
-   container's memory meanwhile, with `docker stats` in another terminal.
+2. Time a rerun with the defaults, 2 cores (`run()`), then with 1 and with 4:
+   `run(dataclasses.replace(settings, spark_cores=4))`. Watch the container's memory meanwhile,
+   with `docker stats` in another terminal.
 3. On a branch (`git switch -c shuffle`), set Spark's `spark.sql.shuffle.partitions` in the jobs'
    session (`build_session` in `spark/jobs/session.py`), to 8 and then to 32, and time a rerun
-   with `ARGS=--explain` for each. Switch back (`git switch -`) when you are done.
+   with `run(explain=True)` for each. The session need not restart: each run starts a new
+   container, which reads `spark/` as it is. Commit there, and switch back (`git switch -`) when
+   you are done.
 
-- **Check:** the first run prints "station_month: 1,342,863 rows; 1,342,863 inserted, 0 updated,
-  0 deleted; created in snapshot <id>": as many station-months as `lakehouse`'s
-  `fct_station_month` holds, while no daily refresh has changed `lakehouse`
-  (`docs/measurements.md`, "The cross-check against dbt on real data"). It prints
-  "station_normal: 0 rows" too: `lakehouse` holds no year of 1991 to 2020. A rerun prints
-  "nothing to write" for both, whatever the settings. The plan has two `Exchange
-  hashpartitioning` lines, the first by `station_id` and `obs_date`, the second by `station_id`
-  and the month (`_groupingexpression`), each into 200 partitions, and into 8 or 32 on your
-  branch. The scan, `BatchScan source.raw.ghcn_daily`, carries the filters on `_deleted_at`,
-  `q_flag` and `element`. The times and the memory are yours to note: they vary from run to run.
+- **Check:** the first run prints "station_month: 1,342,863 rows; 1,342,863 inserted, 0 updated, 0
+  deleted; created in snapshot <id>": as many station-months as `lakehouse`'s `fct_station_month`
+  holds, while no daily refresh has changed `lakehouse` (`docs/measurements.md`, "The cross-check
+  against dbt on real data"). It prints "station_normal: 0 rows" too: `lakehouse` holds no year of
+  1991 to 2020. A rerun prints "nothing to write" for both, whatever the settings. The plan has two
+  `Exchange hashpartitioning` lines, each into 200 partitions, and into 8 or 32 on your branch: the
+  upper one by `station_id` and `_groupingexpression` (the month), the lower one by `station_id` and
+  `obs_date`. The plan prints the last step first. The scan, `BatchScan source.raw.ghcn_daily`,
+  carries the filters on `_deleted_at`, `q_flag` and `element`. The times and the memory are yours
+  to note: they vary from run to run.
 - **Think:** both groupings start with the station: could one shuffle by `station_id` serve
   both, and what would that cost? Why does each `Exchange` sit between two `HashAggregate`
   lines? The plan starts with `AdaptiveSparkPlan isFinalPlan=false`: what may Spark still change
@@ -458,10 +485,17 @@ warehouse. The reruns do the same work and write nothing, so time those.
 ## 12. Lower the memory limit until the job is killed
 
 A Spark job's container has a hard memory limit with no swap, `LAKEHOUSE_SPARK_MEMORY` (default
-3g). The JVM's heap, `LAKEHOUSE_SPARK_HEAP` (1g), is only a part of what counts against it. Rerun
-exercise 11's command with the limit lowered in the `env` prefix: `LAKEHOUSE_SPARK_MEMORY=2g`,
-then `1g`. Never raise it above the default on this machine. Before each run, start Docker's
-event stream in a second terminal, and stop it with Ctrl-C afterwards:
+3g). The JVM's heap, `LAKEHOUSE_SPARK_HEAP` (1g), is only a part of what counts against it. In
+the practice session, rerun the job with exercise 11's `run`, the limit lowered to 2g and then to
+1g. Never raise it above the default on this machine.
+
+```python
+run(dataclasses.replace(settings, spark_memory="2g"))
+run(dataclasses.replace(settings, spark_memory="1g"))
+```
+
+Before each run, start Docker's event stream in a second terminal, and stop it with Ctrl-C
+afterwards:
 
 ```bash
 docker events --filter event=oom
@@ -473,25 +507,29 @@ After a run that failed, read the kernel's log of the last minutes:
 journalctl -k --since "15 min ago" | grep -i -e "out of memory" -e oom-kill
 ```
 
-Then keep the 1g limit and do what the error message suggests: lower the heap, with
-`LAKEHOUSE_SPARK_HEAP=512m` in the prefix too.
+Then keep the 1g limit and do what the error message suggests, a smaller heap:
+`run(dataclasses.replace(settings, spark_memory="1g", spark_heap="512m"))`.
 
-- **Check:** at 2g the rerun still prints "nothing to write" for both tables. At 1g it fails
-  early, long before a rerun would end: "SparkJobFailed: climate.py was killed at the container's
-  memory limit of 1g (exit 137). Raise LAKEHOUSE_SPARK_MEMORY, or lower LAKEHOUSE_SPARK_HEAP (now
-  1g) or LAKEHOUSE_SPARK_CORES (now 2)." Docker's stream prints a `container oom` line for the
-  container `mini-lakehouse-spark-run-<id>`. The kernel's log says "Memory cgroup out of memory:
-  Killed process <pid> (java)", with `UID:185`, the image's user `spark`, and names the cgroup
-  `docker-<container id>.scope`. `docker ps -a` lists no Spark container afterwards, and in the
-  practice warehouse `climate.station_month` and `climate.station_normal` still have one
-  snapshot each. With the 512m heap the job runs much longer, and is killed at the same limit all
-  the same: the message now says "(now 512m)".
+- **Check:** these are the results of the runs made for this text, on this machine
+  (`docs/measurements.md`, "The memory limit, lowered until the job is killed"); yours may differ.
+  At 2g the rerun prints "nothing to write" for both tables. At 1g it fails early, long before a
+  rerun would end, with "mini_lakehouse.spark_runtime.SparkJobFailed: climate.py was killed at
+  the container's memory limit of 1g (exit 137). Raise LAKEHOUSE_SPARK_MEMORY, or lower
+  LAKEHOUSE_SPARK_HEAP (now 1g) or LAKEHOUSE_SPARK_CORES (now 2)." Docker's stream prints one
+  line, `<time> container oom <container id> (...)`, whose labels include
+  `name=mini-lakehouse-spark-run-<id>`.
+  The kernel's log says "Memory cgroup out of memory: Killed process <pid> (java)", with
+  `UID:185`, the image's user `spark`, and names the cgroup `docker-<container id>.scope`.
+  `docker ps -a` lists no Spark container afterwards, and `climate.station_month` and
+  `climate.station_normal` still have one snapshot each. With the 512m heap the job ran for
+  minutes rather than seconds, and was killed at the same limit all the same: the message then
+  says "(now 512m)".
 - **Think:** exit 137 is 128 + 9, a SIGKILL from the kernel: why does the JVM's own log say
-  nothing about it, and how would a heap too small for the job fail instead? The smaller heap
-  did not save the job: what else in the container uses memory? Why a hard limit with no swap on
-  a desktop rather than letting the job swap (README, "Spark in local mode, one container per
-  job")? What would a kill during the `MERGE` leave in the table (`docs/operations.md`,
-  "Troubleshooting")?
+  nothing about it, and how would a heap too small for the job fail instead? In the runs made
+  here the smaller heap did not save the job: what else in the container uses memory? Why a hard
+  limit with no swap on a desktop rather than letting the job swap (README, "Spark in local mode,
+  one container per job")? What would a kill during the `MERGE` leave in the table
+  (`docs/operations.md`, "Troubleshooting")?
 
 ## 13. Add a table of anomalies to the climate job
 
@@ -516,12 +554,13 @@ it out, as it leaves out the normals. Work on a branch.
    `uv run pytest -m integration tests/integration/test_spark_climate.py`. Say what the table
    holds in `docs/architecture.md` ("The climate job"), in the same commit.
 
-- **Check:** the first run prints a third line, "station_month_anomaly: 4 rows; 4 inserted, 0
-  updated, 0 deleted; created in snapshot <id>", and station A's (`ACW00011604`) January 2024 and
-  January 2025 have `tmax_anomaly_c` -0.5 and 0.5. After `CHANGED_2025` is synced, the job
-  reports 0 inserted, 2 updated and 1 deleted for it, 3 rows: A's two Januaries become -0.75 and
-  0.75, and B's (`AE000041196`) January 2025 is gone. The rerun with nothing changed writes no snapshot in any
-  of the three tables. The module's other tests pass unchanged.
+- **Check:** on the first run the result's `tables` has a third entry, `station_month_anomaly`, with
+  `created` true, 4 rows and 4 inserted, which `make climate` would print as "station_month_anomaly:
+  4 rows; 4 inserted, 0 updated, 0 deleted; created in snapshot <id>". Station A's (`ACW00011604`)
+  January 2024 and January 2025 have `tmax_anomaly_c` -0.5 and 0.5. After `CHANGED_2025` is synced,
+  the job reports 0 inserted, 2 updated and 1 deleted for it, 3 rows: A's two Januaries become -0.75
+  and 0.75, and B's (`AE000041196`) January 2025 is gone. The rerun with nothing changed writes no
+  snapshot in any of the three tables. The module's other tests pass unchanged.
 - **Think:** why compute it from the two tables rather than from RAW again? One observation of
   1995 corrected: which rows of the three tables change, and which data files does the
   copy-on-write `MERGE` then rewrite? dbt would need tombstones for this table: why does Spark

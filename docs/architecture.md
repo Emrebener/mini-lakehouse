@@ -609,6 +609,14 @@ the read-only list; the source may be on it.
   `MERGE`, because an empty one still commits a snapshot (Spark spec, section
   [19](superpowers/specs/2026-12-05-spark-second-engine-design.md#19-changes-during-the-build)).
   So an unchanged rerun writes nothing.
+- **A guard on deletions,** as in the sync. Before each `MERGE`, the job stops if the change set
+  would delete more than `LAKEHOUSE_MAX_DELETE_SHARE` (default 5%) of the rows the table holds,
+  and writes nothing to that table or to a later one (`DeleteGuard` in `climate.py`). A wrong or
+  truncated source must not empty a table: without the guard, a run of the job from
+  `lakehouse`'s RAW into `lakehouse_climate`'s `climate` namespace would delete most of its
+  station-months and all its normals (reasoning from the `MERGE`, not run).
+  `--allow-mass-delete` lets a run through
+  (`tests/integration/test_spark_climate.py::test_a_source_that_would_empty_a_table_is_refused_unless_allowed`).
 - **No tombstones.** Spark's `MERGE` can delete, so a station-month whose observations are gone
   is deleted outright, in the same commit as the other changes. dbt's incremental merge can only
   insert and update. So the dbt difference marts write a gone row as a tombstone

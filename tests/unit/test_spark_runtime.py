@@ -333,3 +333,21 @@ def test_the_climate_cli_prints_the_plan_after_the_tables(S, fake_run, monkeypat
         "== Physical Plan ==",
         "Exchange hashpartitioning(station_id#0, 200)",
     ]
+
+
+def test_climate_passes_the_delete_guard_and_the_override_only_when_asked(S, fake_run):
+    fake_run.stdout = 'RESULT {"job": "climate"}\n'
+    climate(dataclasses.replace(S, max_delete_share=0.25))
+    args = fake_run.calls[-1].args[0]
+    assert args[args.index("--max-delete-share") + 1] == "0.25"
+    assert "--allow-mass-delete" not in args
+    climate(S, allow_mass_delete=True)
+    assert "--allow-mass-delete" in fake_run.calls[-1].args[0]
+
+
+def test_the_climate_cli_takes_the_override(S, fake_run, monkeypatch, capsys):
+    monkeypatch.setattr(spark_runtime.Settings, "from_env", lambda: S)
+    result = {"job": "climate", "source_rows": 0, "tables": {}}
+    fake_run.stdout = "RESULT " + json.dumps(result) + "\n"
+    assert spark_runtime.main(["climate", "--allow-mass-delete"]) == 0
+    assert "--allow-mass-delete" in fake_run.calls[-1].args[0]

@@ -15,11 +15,17 @@ from pytest import approx
 from mini_lakehouse import catalog
 from mini_lakehouse.lakehouse import connect, latest_snapshot_id
 from mini_lakehouse.maintenance import compact
-from mini_lakehouse.reclaim import purge_tables
 from mini_lakehouse.spark_runtime import SparkJobFailed, maintain
 from tests.support.ghcn_fixture import BASE, CHANGED_2025, make_source, write_year
 
-from .conftest import build, load_raw, sync_year, table_files, vended_connection
+from .conftest import (
+    build,
+    load_raw,
+    purge_test_warehouse,
+    sync_year,
+    table_files,
+    vended_connection,
+)
 
 pytestmark = [pytest.mark.integration, pytest.mark.spark]
 
@@ -71,8 +77,7 @@ def churned(test_settings, tmp_path_factory):
     """Fixture data after a changed year, a second dbt build and a DuckDB compaction of
     raw.ghcn_daily, plus two kinds of orphans: the files DuckDB's own expiry cut loose in
     stg_ghcn__observations, and a stray file written into fct_daily_weather's folder."""
-    # The session's warehouse is the climate job's target too, which purge_tables refuses.
-    purge_tables(test_settings, wait=False, allow_main=True)
+    purge_test_warehouse(test_settings, wait=False)
     root = tmp_path_factory.mktemp("churned")
     src = make_source(root)
     con = connect(test_settings)
@@ -249,5 +254,5 @@ def test_a_table_that_was_never_written_is_reported_with_no_snapshot(lake, test_
     lake.execute("CREATE TABLE lake.e.never_written (x INTEGER)")
     result = maintain(test_settings, apply=True, older_than=NOW(), keep=1)
     assert by_table(result)["e.never_written"]["snapshots_before"] == 0
-    purge_tables(test_settings, allow_main=True)  # the climate job's target too, as in `churned`
+    purge_test_warehouse(test_settings)
     assert maintain(test_settings)["tables"] == []  # a warehouse with no table

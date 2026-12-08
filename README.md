@@ -177,8 +177,8 @@ as long, 1 h 23 min 7 s, and writes nothing. The image is 2,427,491,004 bytes
   `fct_station_month` there: 1,342,863 station-months compared, 0 differ, with the counts compared
   exactly and the doubles within 1e-9 relative
   ([measurements](docs/measurements.md#the-cross-check-against-dbt-on-real-data)).
-- **Learning.** This is a portfolio project, and its owner wanted to use Spark on real data and on
-  tables that another engine writes.
+- **Practice.** This is a portfolio project, and its owner wanted practice with Spark on real data
+  and on tables that another engine writes.
 
 `station_normal` is rounded on purpose. Each monthly figure is rounded to 9 decimal places before
 it is averaged, so that a rerun gets the same result in any order and writes nothing. Its normals

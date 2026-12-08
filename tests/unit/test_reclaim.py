@@ -1,4 +1,5 @@
 import dataclasses
+import json
 
 import pytest
 
@@ -385,3 +386,15 @@ def test_the_command_prints_its_own_refusal_of_a_read_only_warehouse(monkeypatch
 
 def test_read_only_warehouse_is_still_importable_from_the_spark_runtime():
     assert spark_runtime.ReadOnlyWarehouse is ReadOnlyWarehouse
+
+
+def test_the_command_lets_a_bug_keep_its_traceback(monkeypatch):
+    """Only the reclaim's own refusals and the catalog's and filer's errors become one line. A
+    subclass such as JSONDecodeError is a bug in the code, and must not be hidden."""
+
+    def broken(settings, *, apply):
+        raise json.JSONDecodeError("Expecting value", "", 0)
+
+    monkeypatch.setattr(reclaim, "reclaim", broken)
+    with pytest.raises(json.JSONDecodeError):
+        reclaim.main(["--apply"])

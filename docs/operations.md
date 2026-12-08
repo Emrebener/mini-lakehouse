@@ -229,7 +229,10 @@ files, <bytes> bytes; <n> orphan files removed`.
   warehouse, any of `--older-than`, `--keep`, `--orphans-older-than` and `--tables` is refused
   before anything starts, unless `--allow-main` is given too (`allow_main=True` in
   `spark_runtime.maintain`): the snapshots such a run lets go are gone for good. A dry run, a
-  plain `--apply` and the weekly schedule use the retention settings and need no flag. The
+  plain `--apply` and the weekly schedule use the retention settings and need no flag. The flag
+  guards the one-off options only: changing the settings themselves (`LAKEHOUSE_EXPIRE_DAYS`,
+  `LAKEHOUSE_EXPIRE_KEEP`, `LAKEHOUSE_ORPHAN_DAYS`) changes what every applied run lets go, on
+  `lakehouse` too, with no flag. The
   refusal: `ValueError: Refused: lakehouse is the main warehouse: the one-off options <options>
   replace its retention settings for this run, ...`.
 - **Some tables only.** `--tables raw.ghcn_daily,marts.fct_daily_weather` limits the run to
@@ -323,13 +326,13 @@ storage key, and reads the bucket only through SeaweedFS's shell (`fs.ls`, `fs.d
   bytes and a metadata file, `--apply` tries again; if not, remove it by hand as above.
 - **A namespace `reclaim` left by a reclaim that was killed part-way.** The next `--apply` refuses
   to start. A table `reclaim.r<n>` in it was registered from a dead folder. A drop with purge
-  deletes the table's location, so check first, as the reclaim does, that the location is a dead
-  folder: no other table or view is there. In `uv run python`, with the same
-  `LAKEHOUSE_WAREHOUSE`:
+  deletes the table's location, so check first, as the reclaim does, that the location lies in
+  this warehouse's own folder and is a dead folder: no other table or view is there. In
+  `uv run python`, with the same `LAKEHOUSE_WAREHOUSE`:
 
   ```python
-  from mini_lakehouse import catalog
-  from mini_lakehouse.reclaim import dead_folders
+  from mini_lakehouse import catalog, store
+  from mini_lakehouse.reclaim import dead_folders, warehouse_folder
   from mini_lakehouse.settings import Settings
 
   settings = Settings.from_env()
@@ -337,12 +340,14 @@ storage key, and reads the bucket only through SeaweedFS's shell (`fs.ls`, `fs.d
   live = [catalog.table_location(settings, ns, t) for ns, t in catalog.tables(settings) if ns != "reclaim"]
   live += [catalog.view_location(settings, ns, v) for ns, v in catalog.views(settings)]
   location = catalog.table_location(settings, "reclaim", "r0")        # each r<n>, one by one
+  store.to_filer_path(location).startswith(warehouse_folder(settings) + "/")   # True: in this warehouse
   dead_folders(live, [location])                                       # [location]: a dead folder
   catalog.drop_table(settings, "reclaim", "r0", purge=True)           # only then
   catalog.drop_namespace(settings, "reclaim")
   ```
 
-  If `dead_folders` gives `[]`, the location is or holds a live table's or view's folder: drop
+  If the first check gives `False`, the location is outside this warehouse's folder; if
+  `dead_folders` gives `[]`, it is or holds a live table's or view's folder. Either way drop
   that `r<n>` with `purge=False`, which deletes no file. Then run `--apply` again. The lines up to
   `dead_folders` were run read-only on `lakehouse`, which had no namespace `reclaim`; the drops
   were not run here.

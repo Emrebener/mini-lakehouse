@@ -77,6 +77,19 @@ def reset_lake(con: duckdb.DuckDBPyConnection) -> None:
             con.execute(f'DROP SCHEMA {CATALOG}."{schema}"')
 
 
+def purge_test_warehouse(settings: Settings, *, wait: bool = True) -> int:
+    """purge_tables for the tests' own warehouse, and for nothing else.
+
+    The session's warehouse is its climate warehouse too, which purge_tables refuses without
+    allow_main=True; that flag also lets `lakehouse` through. So the name is checked here first:
+    only a `test_<hex>` warehouse is ever purged by a fixture.
+    """
+    assert settings.warehouse.startswith("test_"), (
+        f"the fixtures purge only a test_ warehouse, not {settings.warehouse}"
+    )
+    return purge_tables(settings, wait=wait, allow_main=True)
+
+
 @pytest.fixture(scope="session")
 def test_settings(tmp_path_factory) -> Settings:
     """Settings for a throwaway warehouse `test_<8 hex>`, removed after the session.
@@ -86,8 +99,8 @@ def test_settings(tmp_path_factory) -> Settings:
     it has finished purging, those of the `lake` fixture included, so its folder then holds no
     file. Empty directories can stay in the filer.
 
-    The warehouse is the climate job's target too, so purge_tables, which refuses the climate
-    warehouse, needs allow_main=True for it.
+    The warehouse is the climate job's target too, so the fixtures purge it through
+    purge_test_warehouse.
     """
     name = f"test_{uuid.uuid4().hex[:8]}"
     create_warehouse(name)
@@ -104,7 +117,7 @@ def test_settings(tmp_path_factory) -> Settings:
         yield settings
     finally:
         try:
-            purge_tables(settings, allow_main=True)  # the climate warehouse here: see above
+            purge_test_warehouse(settings)
             reclaim(settings, apply=True)
         finally:
             delete_warehouse(name)
@@ -124,7 +137,7 @@ def lake(test_settings, con):
     It does not wait: the catalog deletes the files in the background, and new tables get new
     folders.
     """
-    purge_tables(test_settings, wait=False, allow_main=True)  # the climate warehouse here
+    purge_test_warehouse(test_settings, wait=False)
     return con
 
 

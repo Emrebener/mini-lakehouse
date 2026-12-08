@@ -9,7 +9,13 @@ from mini_lakehouse.reclaim import purge_tables, reclaim_deleted_warehouse, ware
 from mini_lakehouse.settings import Settings
 from tests.support.ghcn_fixture import make_source
 
-from .conftest import create_warehouse, load_raw, reset_lake, wait_until
+from .conftest import (
+    create_warehouse,
+    load_raw,
+    purge_test_warehouse,
+    reset_lake,
+    wait_until,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -186,3 +192,12 @@ def test_a_deleted_warehouses_folder_is_reclaimed(tmp_path):
         if name in catalog.warehouse_prefixes():
             purge_tables(settings)
             catalog.delete_warehouse(name)
+
+
+@pytest.mark.parametrize("name", ["lakehouse", "lakehouse_climate", "lakehouse_full", "practice"])
+def test_the_fixtures_purge_only_a_test_warehouse(name):
+    """The fixtures pass allow_main=True, because the test warehouse is their climate warehouse
+    too; so they check the name themselves, before anything is asked of the catalog."""
+    settings = dataclasses.replace(Settings.from_env(), warehouse=name)
+    with pytest.raises(AssertionError, match="test_"):
+        purge_test_warehouse(settings)

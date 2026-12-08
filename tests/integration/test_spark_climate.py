@@ -16,11 +16,10 @@ import pytest
 from mini_lakehouse import catalog
 from mini_lakehouse.climate_check import CLIMATE_CATALOG, differing_station_months
 from mini_lakehouse.lakehouse import attach, connect, latest_snapshot_id
-from mini_lakehouse.reclaim import purge_tables
 from mini_lakehouse.spark_runtime import SparkJobFailed, climate
 from tests.support.ghcn_fixture import CHANGED_2025, A, B, make_source, write_year
 
-from .conftest import build, load_raw, sync_year
+from .conftest import build, load_raw, purge_test_warehouse, sync_year
 
 pytestmark = [pytest.mark.integration, pytest.mark.spark]
 
@@ -74,8 +73,7 @@ def run_climate(settings, **kw) -> dict:
 def first_run(test_settings, tmp_path_factory):
     """RAW loaded from BASE into the emptied warehouse, dbt's models built, and the job run once;
     returns that run's result. For the tests that do not change RAW."""
-    # The session's warehouse is the climate job's target too, which purge_tables refuses.
-    purge_tables(test_settings, wait=False, allow_main=True)
+    purge_test_warehouse(test_settings, wait=False)
     con = connect(test_settings)
     try:
         load_raw(con, make_source(tmp_path_factory.mktemp("climate")))

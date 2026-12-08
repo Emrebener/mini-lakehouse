@@ -333,10 +333,10 @@ snapshot kept.
    print_maintenance(maintain(settings, apply=True, older_than=cutoff, keep=1))
    ```
 
-   Run it from this session, where `settings` names the practice warehouse: `make maintain
-   ARGS=--apply` without the prefix would expire `lakehouse`'s snapshots, exercise 1's too. The
-   `assert` stops the block in any other session, such as exercise 1's, where `settings` names
-   `lakehouse`.
+   Run it from this session, where `settings` names the practice warehouse. On `lakehouse` this
+   same run, with its cutoff of now and one snapshot kept, would expire exercise 1's snapshot
+   too; there `maintain` refuses it unless it is given `allow_main=True`. The `assert` stops the
+   block in any other session, such as exercise 1's, where `settings` names `lakehouse`.
 
 - **Check:** your list and the audit agree: 2 files, the first builds' files of
   `stg_ghcn__observations` and `fct_daily_weather`. The audit's total, "expiry would free 2
@@ -403,6 +403,7 @@ bucket with every file in it, and no table refers to it any more (`docs/operatio
 folder (the part of `file_path` before `/data/`, as in exercise 7), and drop the copy:
 
 ```python
+assert settings.warehouse == "practice"  # not exercise 1's session, which is on lakehouse
 with writer_lock(settings):
     con.execute("create table lake.marts.my_copy as select * from lake.marts.fct_daily_weather")
 con.sql("select file_path from iceberg_files(lake.marts.my_copy)")
@@ -558,7 +559,9 @@ it out, as it leaves out the normals. Work on a branch.
 2. An integration test in `tests/integration/test_spark_climate.py`, with the module's `built`
    fixture (the fixture's RAW and dbt's models; normals over 2024 to 2025): the first run, then
    the changed year, as `test_a_changed_year_is_followed_row_by_row` does, then a rerun with
-   nothing changed. Watch it fail, then add the table to `spark/jobs/climate.py`.
+   nothing changed. Put it after the tests that use `first_run`: they share one first run, and
+   `built` empties the warehouse (the module's docstring). Watch it fail, then add the table to
+   `spark/jobs/climate.py`.
 3. Run `make test-spark`, `make lint` and the module:
    `uv run pytest -m integration tests/integration/test_spark_climate.py`. Say what the table
    holds in `docs/architecture.md` ("The climate job"), in the same commit.

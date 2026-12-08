@@ -385,10 +385,19 @@ def main(argv: Sequence[str]) -> int:
     try:
         return _command(args, Settings.from_env())
     except (ValueError, RuntimeError) as err:
-        # The refusals, ReadOnlyWarehouse included, and the catalog's and the filer's errors
-        # (CatalogError, StoreError) are RuntimeErrors or ValueErrors: their message is enough.
+        if not _says_enough(err):
+            raise
         print(err, file=sys.stderr)
         return 2
+
+
+def _says_enough(err: Exception) -> bool:
+    """Whether the error's message is all the user needs: the reclaim's own refusals, which are
+    plain ValueErrors and RuntimeErrors, a read-only warehouse, and the catalog's and the filer's
+    errors. Any other subclass (a JSONDecodeError, say) is a bug and keeps its traceback."""
+    return type(err) in (ValueError, RuntimeError) or isinstance(
+        err, (ReadOnlyWarehouse, catalog.CatalogError, store.StoreError)
+    )
 
 
 def _command(args: argparse.Namespace, settings: Settings) -> int:

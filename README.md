@@ -351,8 +351,8 @@ data on 2026-12-02 (Spark's on 2026-12-06), on a busy desktop machine.
 | **One writer at a time.** | The dbt models read RAW past a timestamp watermark. Overlapping writers could commit an older stamp after a newer one was read, and those rows would be skipped. | Reasoning, not measured. Every writing path takes a lock file on the host, and Dagster runs one run at a time. | spec 8.6; `tests/unit/test_writer_lock.py`, `test_definitions.py::test_instance_allows_one_run_at_a_time` |
 | **Compact a partition only when its deletes or small files cost reads:** 10% of its rows deleted, 100 delete files, or more than 100 small files to merge. | Every rewrite writes a new copy of what it rewrites, and the replaced files stay until maintenance expires the snapshots that use them. DuckDB's rewrite cannot be limited to the partition that needs it. | The one-time rewrite of two tables into year partitions added 847,142,452 bytes. A round over the two years the daily refresh changes would copy 786,607,728 bytes (computed from file sizes, see [Known limitations](#known-limitations)). | measurements; `tests/unit/test_maintenance.py`, `tests/integration/test_maintenance.py` |
 | **The full history in its own warehouse.** `make warehouse NAME=lakehouse_full`, then `make backfill-all WAREHOUSE=lakehouse_full`; the command refuses the main warehouse without `ARGS=--into-main`, and a second warehouse's runs go to a Dagster instance of its own (`.dagster_homes/<name>`). | dbt reads all of RAW. In the main warehouse, the next build would merge 31 times the default rows, the slow path, and STAGING and MARTS are promised for the default years only. | 3,260,473,317 rows, 10.0 GB, loaded in 48 min, in two runs launched by hand over the two ranges that `make backfill-all` plans, before these commands existed. The command itself ran end to end only on test data. | measurements; `tests/integration/test_backfill.py`, `tests/unit/test_backfill.py` |
-| **Spark for snapshot expiry and orphan files,** with an audit first that predicts which data and delete files expiry will free. With `--apply`, the job fails if Iceberg deleted another number of files. | DuckDB 2.0.1's expiry removes snapshots and deletes no file, and Lakekeeper's own maintenance is in its paid edition. Iceberg's Spark procedures delete files with the table's vended credentials. | A practice warehouse with 2024 to 2026, after `make compact ARGS=--all`, with a cutoff of now and one snapshot kept (the largest possible effect): the audit predicted 6 files and 1,227,868,813 bytes, and the applied run freed exactly those. The folder went from 2,477,084,507 to 1,249,185,466 bytes. DuckDB then read all 12 tables, and the whole load, run again, wrote no snapshot. | measurements; `test_spark_maintenance.py::test_maintenance_deletes_exactly_what_the_audit_predicted`, `::test_an_unchanged_pipeline_run_still_writes_nothing` |
-| **Reclaim the folders of dropped tables through the catalog,** in plain Python, with no storage key. | DuckDB's `DROP TABLE` asks the catalog for no purge, so the folder stays. Lakekeeper deletes a dropped table's folder when the drop asks for a purge. So the reclaim registers a dead folder's newest metadata file as a table and drops that table with purge. | Dropping the practice warehouse's 12 tables with purge (`purge_tables`, live tables) took 4 s and its folder from 1,249,185,466 bytes to 0. The reclaim's register-and-purge of dead folders has run only in the tests. | measurements; `test_reclaim.py::test_duckdbs_drop_asks_for_no_purge_and_the_catalogs_does`, `::test_a_table_dropped_by_duckdb_is_found_and_reclaimed` |
+| **Spark for snapshot expiry and orphan files,** with an audit first that predicts which data and delete files expiry will free. With `--apply`, the job fails if Iceberg deleted another number of files. | DuckDB 2.0.1's expiry removes snapshots and deletes no file, and Lakekeeper's own maintenance is in its paid edition. Iceberg's Spark procedures delete files with the table's vended credentials. | A practice warehouse with 2024 to 2026, after `make compact ARGS=--all`, with a cutoff of now and one snapshot kept (the largest possible effect): the audit predicted 6 files and 1,227,868,813 bytes, and the applied run freed exactly those. The folder went from 2,477,084,507 to 1,249,185,466 bytes. DuckDB then read all 12 tables, and the whole load, run again, wrote no snapshot. On `lakehouse`, a one-off expiry of two tables freed exactly the 2 files, 839,567,050 bytes, that its audit predicted. | measurements; `test_spark_maintenance.py::test_maintenance_deletes_exactly_what_the_audit_predicted`, `::test_an_unchanged_pipeline_run_still_writes_nothing` |
+| **Reclaim the folders of dropped tables through the catalog,** in plain Python, with no storage key. | DuckDB's `DROP TABLE` asks the catalog for no purge, so the folder stays. Lakekeeper deletes a dropped table's folder when the drop asks for a purge. So the reclaim registers a dead folder's newest metadata file as a table and drops that table with purge. | Dropping the practice warehouse's 12 tables with purge (`purge_tables`, live tables) took 4 s and its folder from 1,249,185,466 bytes to 0. On `lakehouse`, the reclaim registered and purged the 11 dead folders of the first, failed load, 1,165,213,657 bytes, in 1 min 38 s; then the bucket's 120 folders of deleted warehouses, 98,125,044 bytes, at about 6 seconds per table folder in them. | measurements; `test_reclaim.py::test_duckdbs_drop_asks_for_no_purge_and_the_catalogs_does`, `::test_a_table_dropped_by_duckdb_is_found_and_reclaimed` |
 | **One batch job in Spark: monthly figures per station over the full history, and 1991 to 2020 normals,** into a warehouse of its own, `lakehouse_climate`. A rerun writes only what changed, in one `MERGE` per table. | No dbt model covers the full history. The job runs the second engine over tables that DuckDB wrote. | 3,260,473,317 rows read; 39,185,918 station-months and 978,101 normals written in 1 h 20 min 18 s. A rerun with nothing changed took 1 h 23 min 7 s and wrote nothing. | measurements; `test_spark_climate.py::test_an_unchanged_rerun_writes_no_snapshot`, `::test_a_changed_year_is_followed_row_by_row` |
 | **Both engines measured on that job,** before saying which one suits it. | The Spark spec expected DuckDB to be faster on one machine, and asked for both runs (section 9.5). | DuckDB year by year: 5 min 20 s, about 15 times as fast as Spark at 2 cores and a 1 GiB heap. DuckDB in one statement ran out of memory at 3 GB. Spark was not tuned. | measurements |
 | **Spark in local mode, one container per job, with a hard memory limit,** started by a runner on the host that takes the writer lock for a job that writes. | No Java on the host. A hard limit kills a runaway job, not the desktop. The lock keeps Spark from writing next to the sync or dbt. | The climate job's container: highest sample 2.036 GiB, under its 3 GiB limit. | measurements; `test_spark_runtime.py::test_exit_137_is_reported_as_the_memory_limit`, `::test_a_writing_job_holds_the_writer_lock_and_a_reading_one_does_not` |
@@ -392,29 +392,33 @@ Smaller decisions, each with a test:
 ## Known limitations
 
 **What frees storage, and what does not.** DuckDB and dbt delete no file here. Spark's
-maintenance and the catalog do. Both were measured on a practice warehouse. The state of
-`lakehouse` itself is described below. Even then, disk space comes back only when SeaweedFS
-vacuums its volumes.
+maintenance and the catalog do. Both were measured on a practice warehouse, and both ran once on
+`lakehouse` itself (its state is described below). Even then, disk space comes back only when
+SeaweedFS vacuums its volumes.
 
 - **Freed by Spark's maintenance** (`make maintain ARGS=--apply`, or the weekly schedule): the
   data and delete files that only expired snapshots reference, such as those a compaction
   replaced, and orphan files. On the practice warehouse, with a cutoff of now and one snapshot
   kept, the largest possible effect, the folder shrank by 1,227,899,041 bytes
   ([measurements](docs/measurements.md#maintenance-on-a-practice-warehouse)). Orphan removal has
-  run only in the tests: the practice warehouse had no orphan file.
+  removed files only in the tests: on the practice warehouse it found none, and none in the two
+  tables of `lakehouse` that were expired.
 - **Freed by the catalog:** the folder of a table dropped with purge. `make reclaim ARGS=--apply`
   frees the folders of tables that DuckDB dropped, and
   `make reclaim ARGS="--deleted-warehouse NAME --apply"` those of a deleted warehouse, this way.
   Dropping the practice warehouse's tables with purge took its folder to 0 bytes
   ([measurements](docs/measurements.md#disk-space-the-vacuum)). The reclaim itself, which
-  registers a dead folder's metadata and drops it with purge, has run only in the tests
-  (`tests/integration/test_reclaim.py::test_a_table_dropped_by_duckdb_is_found_and_reclaimed`).
+  registers a dead folder's metadata and drops it with purge, freed `lakehouse`'s 11 dead folders
+  and the bucket's 120 folders of deleted warehouses (below).
 - **Disk space comes back only after a vacuum.** A delete marks bytes in a SeaweedFS volume file
   as garbage, and the file keeps its size until the volume is vacuumed. After the maintenance
   above, the disk bytes did not fall. A vacuum the owner ran by hand freed 1,259,175,535 bytes.
-  Once, SeaweedFS also vacuumed by itself, 14 minutes after a large delete, with nobody running a
-  command. Whether it always does, and how soon, is not known
-  ([measurements](docs/measurements.md#disk-space-the-vacuum)).
+  SeaweedFS also vacuumed by itself, with nobody running a command: 14 minutes after a large
+  delete on a practice warehouse
+  ([measurements](docs/measurements.md#disk-space-the-vacuum)), and 9 minutes after the reclaim
+  on `lakehouse`
+  ([measurements](docs/measurements.md#the-steps-on-lakehouse-and-the-rest-of-the-bucket-2026-12-06-to-2026-12-08)).
+  Whether it always does, and how soon, is not known.
 - **Time travel ends at the retention.** That is the price, not a defect. By default a snapshot
   may expire once it is 7 days old, and a table always keeps its newest 5
   (`LAKEHOUSE_EXPIRE_DAYS`, `LAKEHOUSE_EXPIRE_KEEP`). An expired snapshot cannot be read again.
@@ -453,28 +457,37 @@ vacuums its volumes.
   - **`lakehouse_climate`**, the climate job's tables and the cross-check's, 389,620,453 bytes
     after the cross-check
     ([measurements](docs/measurements.md#the-cross-check-against-dbt-on-real-data)).
-  - **The folders of deleted warehouses** (next paragraph). An integration test session now
-    leaves no file in the bucket, only empty directories
+  - **No folder of a deleted warehouse any more:** the reclaim freed all 120 (next paragraph).
+    The bucket then held 11,629,207,293 bytes, exactly the folders of the three warehouses. An
+    integration test session leaves no file in the bucket, only empty directories
     ([development.md](docs/development.md#the-test-warehouse)).
 
-**The state of `lakehouse` on 2026-12-06.** It has not been maintained or reclaimed. Of maintenance
-and the reclaim, only the reclaim's dry run ran on it, and that changes nothing: it listed 11 dead
-folders, 1,165,213,657 bytes, the tables of the first, failed default load, which DuckDB dropped. A
-second dry run, `make reclaim ARGS=--list-deleted`, listed 120 folders of deleted warehouses
-elsewhere in the bucket, 98,125,044 bytes
-([measurements](docs/measurements.md#dead-folders-in-the-bucket-two-dry-runs-of-the-reclaim)). The
-default retention would free no data file in `lakehouse` yet. A table keeps its newest 5 snapshots,
-and the two tables the one-time compaction rewrote, `stg_ghcn__observations` and
-`fct_daily_weather`, have 2 each. Their first builds' files, 347,927,320 and 491,639,730 bytes, are
-referenced only by each table's older snapshot
-([measurements](docs/measurements.md#files-from-before-a-table-was-partitioned)). They stay until
-that snapshot is 7 days old and the table has 5 newer ones, which daily refreshes that change rows
-would add. `raw.ghcn_daily`'s current snapshot references every one of its data files (Spark spec,
-section
+**The state of `lakehouse` on 2026-12-08.** On the owner's word, it was maintained once by hand and
+its dead folders were reclaimed, from 2026-12-06 to 2026-12-08
+([measurements](docs/measurements.md#the-steps-on-lakehouse-and-the-rest-of-the-bucket-2026-12-06-to-2026-12-08)):
+
+- **A one-off expiry** of the two tables the one-time compaction rewrote, `stg_ghcn__observations`
+  and `fct_daily_weather`, keeping one snapshot each. It freed their first builds' files,
+  347,927,320 and 491,639,730 bytes: exactly the 2 files its audit predicted. Their snapshots from
+  before the compaction cannot be read any more. `raw.ghcn_daily` keeps its 36 snapshots, so the
+  stray loads stay readable, and the other eleven tables have one snapshot each.
+- **The reclaim** of its 11 dead folders, the tables of the first, failed default load, which
+  DuckDB dropped: 1,165,213,657 bytes.
+- **Afterwards** the folder `warehouse/` held 1,233,624,595 bytes, down from 3,238,414,451.
+  DuckDB read all 12 tables, with the same row counts in RAW and in the two facts.
+- **Elsewhere in the bucket,** the 120 folders of deleted warehouses, 98,125,044 bytes, were
+  reclaimed too. Nobody ran a vacuum: SeaweedFS vacuumed by itself, and the disk bytes went from
+  13,846,062,445 to 12,098,206,627.
+
+The default retention has freed nothing on `lakehouse` by itself, and would free no data file there
+yet. The other eleven tables have one snapshot each, and `raw.ghcn_daily`'s current snapshot
+references every one of its data files (Spark spec, section
 [6.9](docs/superpowers/specs/2026-12-05-spark-second-engine-design.md#69-what-expiry-would-free-in-lakehouse-today)),
-so expiring its older snapshots frees no data file. All of this is reasoning from the rule:
-maintenance with the default retention on a warehouse older than 7 days has not been run. Whether to
-expire and reclaim on `lakehouse` once, by hand, is the owner's decision.
+so expiring its older snapshots frees no data file. It applies once the owner switches on the
+weekly schedule. From then on it frees the files a later compaction replaces, once the snapshots
+that still reference them are 7 days old and the table has 5 newer ones. All of this is reasoning
+from the rule: maintenance with the default retention on a warehouse older than 7 days has not
+been run.
 
 Other limitations:
 

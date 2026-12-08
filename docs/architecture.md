@@ -561,7 +561,9 @@ Nothing that DuckDB or dbt does here deletes a file. Two things do: Spark's main
 Both procedures use the table's vended credentials, like every other client
 ([Access model](#access-model)): Spark holds no storage key. On a practice warehouse with the
 default years, expiry deleted exactly the files the audit predicted, and DuckDB then read every
-table ([measurements](measurements.md#maintenance-on-a-practice-warehouse)).
+table ([measurements](measurements.md#maintenance-on-a-practice-warehouse)). So did a one-off
+expiry of two tables of `lakehouse`
+([measurements](measurements.md#the-steps-on-lakehouse-and-the-rest-of-the-bucket-2026-12-06-to-2026-12-08)).
 
 **Retention.** A snapshot may expire once it is `LAKEHOUSE_EXPIRE_DAYS` old (default 7), and a
 table always keeps its newest `LAKEHOUSE_EXPIRE_KEEP` (default 5). An orphan is removed once it

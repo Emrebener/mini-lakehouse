@@ -22,8 +22,10 @@ the owner must be able to explain in an interview.
   pipeline runs on the host with `uv`.
 
 The owner's machine has three warehouses: `lakehouse`, the main one (2024 to 2026 as loaded on
-2026-12-02, every layer), `lakehouse_full` (the full history, RAW only), and `lakehouse_climate`
-(the climate job's tables).
+2026-12-02, every layer; on 2026-12-06 its two compacted tables were expired once by hand and its
+dead folders reclaimed), `lakehouse_full` (the full history, RAW only), and `lakehouse_climate`
+(the climate job's tables). The folders of deleted warehouses were reclaimed by 2026-12-08
+(`docs/measurements.md`, "The steps on `lakehouse` and the rest of the bucket").
 
 ## Hard rules
 

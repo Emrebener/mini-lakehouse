@@ -58,13 +58,19 @@ Removing old table versions and the files only they point to.
   ([architecture.md](architecture.md#snapshot-expiry-and-orphan-files)). On a practice warehouse
   with the default years, the audit predicted 6 files and 1,227,868,813 bytes, and the applied
   run freed exactly those ([measurements](measurements.md#maintenance-on-a-practice-warehouse)).
+- **Done on `lakehouse`, once, by hand (2026-12-06).** On the owner's word, a one-off expiry of
+  `marts.fct_daily_weather` and `staging.stg_ghcn__observations`, keeping one snapshot each,
+  freed exactly the 2 files, 839,567,050 bytes, that its audit predicted: their first builds'
+  files. `raw.ghcn_daily` kept its 36 snapshots
+  ([measurements](measurements.md#the-steps-on-lakehouse-and-the-rest-of-the-bucket-2026-12-06-to-2026-12-08)).
 - **Still open:**
-  - **`lakehouse` itself** has not been maintained. The default retention would free no data
-    file there yet ([README](../README.md#known-limitations)). A one-off expiry there waits for
-    the owner's word.
+  - **The default retention on `lakehouse`** has freed nothing there by itself, and would free
+    no data file yet ([README](../README.md#known-limitations)). It runs once the owner switches
+    on the weekly schedule.
   - **Not run:** maintenance with the default retention on a warehouse that daily refreshes have
-    written to for more than 7 days, and orphan removal on real data: the practice warehouse had
-    no orphan file ([measurements](measurements.md#not-measured-on-2026-12-06)).
+    written to for more than 7 days, and orphan removal on real data: it found no orphan file on
+    the practice warehouse, nor in the two tables expired on `lakehouse`
+    ([measurements](measurements.md#not-measured-on-2026-12-06)).
 - **Why it waited** in the first version: a non-goal (design spec, section 2), and no tool in
   that stack deleted the files.
 - **Known (run):** PyIceberg 0.12.0 expired snapshots through Lakekeeper (5 down to 1) and the
@@ -111,11 +117,16 @@ Removing old table versions and the files only they point to.
   [6.6](superpowers/specs/2026-12-05-spark-second-engine-design.md#66-dropped-tables-and-the-catalogs-purge);
   `test_reclaim.py::test_duckdbs_drop_asks_for_no_purge_and_the_catalogs_does`). The integration
   tests' teardown now drops every table with purge, and a session leaves no file.
-- **Still open: the folders in the real bucket.** On 2026-12-06 the reclaim's dry runs listed 11
-  dead folders in `lakehouse`, 1,165,213,657 bytes (the tables of the first, failed default
-  load), and 120 folders of deleted warehouses, 98,125,044 bytes
-  ([measurements](measurements.md#dead-folders-in-the-bucket-two-dry-runs-of-the-reclaim)).
-  Reclaiming them waits for the owner's word.
+- **Done, in the real bucket (2026-12-06 to 2026-12-08).** On the owner's word, the reclaim freed
+  the 11 dead folders of `lakehouse`, 1,165,213,657 bytes (the tables of the first, failed
+  default load), and the 120 folders of deleted warehouses, 98,125,044 bytes. Afterwards the
+  bucket held the folders of the three warehouses and nothing else
+  ([measurements](measurements.md#the-steps-on-lakehouse-and-the-rest-of-the-bucket-2026-12-06-to-2026-12-08)).
+- **Known (run, 2026-12-07): a reclaim stopped from outside leaves its work half done.** The first
+  run over the deleted warehouses was stopped while the machine was short of memory. One
+  warehouse it had made for the purpose was still there, with an empty namespace `reclaim` and 25
+  dead folders, and was finished by hand
+  ([operations.md](operations.md#reclaiming-dead-folders), "Left for removal by hand").
 - **By hand** only for a dead folder with no metadata file, which the catalog cannot register: a
   separate, visible step that names it, such as `fs.rm -r <path>` in
   `docker compose exec seaweedfs weed shell`, after `fs.du <path>`.
@@ -277,9 +288,13 @@ test runner instead of two.
   warehouse's files, `lakehouse_full`'s included, so the owner runs the vacuum by hand
   ([operations.md](operations.md#disk-space-and-the-vacuum)).
 - **Known (run, 2026-12-06):** the disk bytes fall only after a vacuum. The owner's vacuum, which
-  needs the shell's `lock`, freed 1,259,175,535 bytes. Once, SeaweedFS vacuumed two volumes by
-  itself, 14 minutes after a large delete, with nobody running a command
+  needs the shell's `lock`, freed 1,259,175,535 bytes. SeaweedFS vacuumed two volumes by itself,
+  14 minutes after a large delete, with nobody running a command
   ([measurements](measurements.md#disk-space-the-vacuum)).
+- **Known (run, 2026-12-06 to 2026-12-08):** it did again after the reclaim on `lakehouse`: 9
+  minutes later, and three more times on 2026-12-07. Nobody ran a vacuum, and the disk bytes went
+  from 13,846,062,445 to 12,098,206,627
+  ([measurements](measurements.md#the-steps-on-lakehouse-and-the-rest-of-the-bucket-2026-12-06-to-2026-12-08)).
 - **Known (run, read only, in the Spark spike):** this `weed mini` logs "Vacuum plugin worker
   connected, disabling master automatic vacuum".
 - **Not known:** whether SeaweedFS's own vacuum always follows a large delete, and how soon.

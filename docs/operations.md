@@ -231,8 +231,12 @@ files, <bytes> bytes; <n> orphan files removed`.
   numbers. The deletions are done by then. The job prints its result line before the check, so
   the error (`SparkJobFailed`) still carries the whole result, the record of what was deleted.
 - **Measured** on a practice warehouse with the default years, with the largest possible effect:
-  [measurements](measurements.md#maintenance-on-a-practice-warehouse). On `lakehouse` it has not
-  been applied.
+  [measurements](measurements.md#maintenance-on-a-practice-warehouse). On `lakehouse` it was
+  applied once, by hand, on the owner's word: to `marts.fct_daily_weather` and
+  `staging.stg_ghcn__observations` with `--keep 1`, and it freed exactly the 2 files its audit
+  predicted
+  ([measurements](measurements.md#the-steps-on-lakehouse-and-the-rest-of-the-bucket-2026-12-06-to-2026-12-08)).
+  The default retention has not run there.
 
 ## Reclaiming dead folders
 
@@ -289,6 +293,9 @@ storage key, and reads the bucket only through SeaweedFS's shell (`fs.ls`, `fs.d
   folders as above, and deletes the warehouse again, also when the reclaim fails. If the
   warehouse `NAME` then has another prefix, it was not created by the reclaim: it stops and
   leaves that warehouse alone. The option takes several names.
+- **Run on the real bucket** on the owner's word: `lakehouse`'s 11 dead folders in 1 min 38 s,
+  then the 120 folders of deleted warehouses, at about 6 seconds per table folder in them
+  ([measurements](measurements.md#the-steps-on-lakehouse-and-the-rest-of-the-bucket-2026-12-06-to-2026-12-08)).
 
 **Left for removal by hand:**
 
@@ -313,6 +320,15 @@ storage key, and reads the bucket only through SeaweedFS's shell (`fs.ls`, `fs.d
   ```
 
   Then run `--apply` again.
+- **A warehouse `NAME` left by a `--deleted-warehouse NAME --apply` that was stopped part-way.**
+  Seen once, after a run was stopped from outside
+  ([measurements](measurements.md#the-steps-on-lakehouse-and-the-rest-of-the-bucket-2026-12-06-to-2026-12-08)):
+  the warehouse made for the reclaim was still there, with the namespace `reclaim`, empty, and
+  dead folders. It is now a live warehouse, so `--deleted-warehouse NAME` refuses it (from the
+  code, `_refuse_live`). With
+  `LAKEHOUSE_WAREHOUSE=NAME`, empty and drop the namespace as above, run
+  `make reclaim ARGS=--apply`, then delete the warehouse: `catalog.delete_warehouse("NAME")` in
+  `uv run python`.
 
 ## Disk space and the vacuum
 
@@ -338,9 +354,12 @@ printf 'lock\nvolume.vacuum -collection lakehouse -volumeId 14,15\nunlock\n' | d
   `DeletedByteCount` is a large share of their `Size` in `volume.list`. Without `-volumeId`,
   `volume.vacuum` takes every volume whose garbage is above `-garbageThreshold`, 0.3 by default
   (read in `volume.vacuum -h`; not run that way).
-- **SeaweedFS may vacuum by itself.** Once, 14 minutes after a large delete, its log showed
-  "Vacuum task completed successfully" with nobody running a command. Whether it always does,
-  and how soon, is not known.
+- **SeaweedFS vacuums by itself, at least sometimes.** 14 minutes after a large delete, its log
+  showed "Vacuum task completed successfully" with nobody running a command
+  ([measurements](measurements.md#disk-space-the-vacuum)). After the reclaim on `lakehouse` it
+  vacuumed 9 minutes later, and the disk bytes fell with no vacuum run by hand
+  ([measurements](measurements.md#the-steps-on-lakehouse-and-the-rest-of-the-bucket-2026-12-06-to-2026-12-08)).
+  Whether it always does, and how soon, is not known.
 
 ## The climate job
 

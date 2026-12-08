@@ -147,7 +147,10 @@ with the bucket prefix `NAME/`.
   with DuckDB, then deletes the warehouse (`purge_tables`, `reclaim` and `delete_warehouse`,
   [development.md](development.md#the-test-warehouse)): the catalog deletes the dropped tables'
   files. Lakekeeper refuses to delete a warehouse while a purge is unfinished (409,
-  `WarehouseHasUnfinishedTasks`).
+  `WarehouseHasUnfinishedTasks`). `purge_tables` refuses `lakehouse` and the climate warehouse
+  (`LAKEHOUSE_CLIMATE_WAREHOUSE`, default `lakehouse_climate`) unless called with
+  `allow_main=True`. In the tests the throwaway warehouse is the climate job's target too, so
+  their fixtures pass it.
   [EXERCISES.md](../EXERCISES.md#when-you-are-done) removes its practice warehouse the same way,
   so it leaves no file in the bucket.
 
@@ -222,6 +225,13 @@ files, <bytes> bytes; <n> orphan files removed`.
 - **A one-off retention.** `--older-than <ISO time>` and `--keep <n>` replace the expiry cutoff
   and the count for one run, `--orphans-older-than <ISO time>` the orphan cutoff. A time without
   a zone is UTC. `--keep` is at least 1: Iceberg always keeps a table's current snapshot.
+- **On `lakehouse`, a one-off retention needs `--allow-main`.** With `--apply` on the main
+  warehouse, any of `--older-than`, `--keep`, `--orphans-older-than` and `--tables` is refused
+  before anything starts, unless `--allow-main` is given too (`allow_main=True` in
+  `spark_runtime.maintain`): the snapshots such a run lets go are gone for good. A dry run, a
+  plain `--apply` and the weekly schedule use the retention settings and need no flag. The
+  refusal: `ValueError: Refused: lakehouse is the main warehouse: the one-off options <options>
+  replace its retention settings for this run, ...`.
 - **Some tables only.** `--tables raw.ghcn_daily,marts.fct_daily_weather` limits the run to
   those. A name the warehouse does not have stops the run before any table is touched, and the
   message lists the tables there are.
@@ -235,7 +245,8 @@ files, <bytes> bytes; <n> orphan files removed`.
   `staging.stg_ghcn__observations` with `--keep 1`, and it freed exactly the 2 files its audit
   predicted
   ([measurements](measurements.md#the-steps-on-lakehouse-and-the-rest-of-the-bucket-2026-12-06-to-2026-12-08)).
-  The default retention has not run there.
+  That was before `--allow-main` existed; the same command now needs it. The default retention
+  has not run there.
 
 ## Reclaiming dead folders
 
@@ -292,6 +303,11 @@ storage key, and reads the bucket only through SeaweedFS's shell (`fs.ls`, `fs.d
   folders as above, and deletes the warehouse again, also when the reclaim fails. If the
   warehouse `NAME` then has another prefix, it was not created by the reclaim: it stops and
   leaves that warehouse alone. The option takes several names.
+- **A refusal ends the command with one line on stderr and exit code 2,** with no traceback: a
+  warehouse on the read-only list, a live warehouse's name, nested namespaces, a folder shared
+  with another warehouse, a namespace `reclaim` that already exists. An error from the catalog
+  (`CatalogError`) or from SeaweedFS's shell (`StoreError`) ends it the same way. A folder that
+  did not empty in time still ends it with a `TimeoutError` (below).
 - **Run on the real bucket** on the owner's word: `lakehouse`'s 11 dead folders in 1 min 38 s,
   then the 120 folders of deleted warehouses, in two runs; the second, over 17 of them, took
   about 6 seconds per table folder
@@ -306,20 +322,30 @@ storage key, and reads the bucket only through SeaweedFS's shell (`fs.ls`, `fs.d
   names it; the table is already dropped. Run the dry run again later: if the folder still holds
   bytes and a metadata file, `--apply` tries again; if not, remove it by hand as above.
 - **A namespace `reclaim` left by a reclaim that was killed part-way.** The next `--apply` refuses
-  to start. A table `reclaim.r<n>` in it was registered from a dead folder. In `uv run python`,
-  with the same `LAKEHOUSE_WAREHOUSE`:
+  to start. A table `reclaim.r<n>` in it was registered from a dead folder. A drop with purge
+  deletes the table's location, so check first, as the reclaim does, that the location is a dead
+  folder: no other table or view is there. In `uv run python`, with the same
+  `LAKEHOUSE_WAREHOUSE`:
 
   ```python
   from mini_lakehouse import catalog
+  from mini_lakehouse.reclaim import dead_folders
   from mini_lakehouse.settings import Settings
 
   settings = Settings.from_env()
   [t for t in catalog.tables(settings) if t[0] == "reclaim"]          # what is in it
-  catalog.drop_table(settings, "reclaim", "r0", purge=True)           # each r<n>, one by one
+  live = [catalog.table_location(settings, ns, t) for ns, t in catalog.tables(settings) if ns != "reclaim"]
+  live += [catalog.view_location(settings, ns, v) for ns, v in catalog.views(settings)]
+  location = catalog.table_location(settings, "reclaim", "r0")        # each r<n>, one by one
+  dead_folders(live, [location])                                       # [location]: a dead folder
+  catalog.drop_table(settings, "reclaim", "r0", purge=True)           # only then
   catalog.drop_namespace(settings, "reclaim")
   ```
 
-  Then run `--apply` again.
+  If `dead_folders` gives `[]`, the location is or holds a live table's or view's folder: drop
+  that `r<n>` with `purge=False`, which deletes no file. Then run `--apply` again. The lines up to
+  `dead_folders` were run read-only on `lakehouse`, which had no namespace `reclaim`; the drops
+  were not run here.
 - **A warehouse `NAME` left by a `--deleted-warehouse NAME --apply` that was stopped part-way.**
   Seen once, after a run was stopped from outside
   ([measurements](measurements.md#the-steps-on-lakehouse-and-the-rest-of-the-bucket-2026-12-06-to-2026-12-08)):
@@ -400,6 +426,12 @@ container. Build the image first with `make spark-image`. How the job works:
   while it runs ([measurements](measurements.md#the-climate-job-over-the-full-history)). The
   working files are in the container's writable layer and go with the container. Check the free
   disk space before a run.
+- **It holds the writer lock for the whole run,** so about 80 minutes over the full history. A
+  writer that starts meanwhile waits up to 10 minutes for the lock, then fails with
+  `TimeoutError`. The daily refresh's RAW runs at 12:00 UTC retry that error three times, so they
+  fail after about 40 minutes ([postponed](postponed.md#smaller-items), "Retries that cannot
+  help"; from the code, not run), and the next day's refresh catches up. Do not start
+  `make climate` shortly before 12:00 UTC.
 - **A change to the tables' columns** in `spark/jobs/weather.py` does not reach existing tables:
   the job creates a table only when it is missing, and afterwards compares its result with the
   table column by column, by name. A new column there makes that comparison fail (reasoning from
@@ -624,7 +656,7 @@ echo "fs.ls /buckets/lakehouse" | docker compose exec -T seaweedfs weed shell   
 |---|---|---|
 | ``DriverMismatch: ... Run `make setup`.`` before any dbt run | The DuckDB library for dbt is missing, broken, or not the version of the `duckdb` package | `make setup`. If you changed the `duckdb` pin, change `scripts/setup_driver.py` with it ([development.md](development.md#upgrade-a-pinned-version)). The messages: [dbt.md](dbt.md#the-driver). |
 | ``LakehouseUnavailable: Cannot attach warehouse '<name>' at <uri>. Are the services running? Try `make up`. (...)`` | Nothing answers at the catalog URI | `docker compose ps`, then `make up`. Any other attach error, such as an unknown warehouse name, comes as a plain DuckDB error without this hint: check `LAKEHOUSE_WAREHOUSE` and the warehouse list. |
-| `<label>: <n> of <m> live rows would be deleted (guard: <share>). Nothing was written.` (`DeleteGuardError`, not retried) | The source lost more than the guard's share of a scope's live rows: a truncated download, or a real mass withdrawal | The failed run records no metadata. Measure the source as it is now and compare it with the `source_files` and `source_bytes` of earlier runs of that asset: in the session of [Looking inside the lakehouse](#looking-inside-the-lakehouse), `from mini_lakehouse.source import GhcnSource`, then `con.sql(GhcnSource("s3://noaa-ghcn-pds").year_files_sql(<year>))`, or `.reference_files_sql("ghcnd-stations.txt")` for a reference file. If the removal is real, sync that scope once with a higher share: the `lakehouse` resource's `max_delete_share` in the run config, or `LAKEHOUSE_MAX_DELETE_SHARE` ([EXERCISES.md](../EXERCISES.md) exercise 2 shows both). |
+| `<label>: <n> of <m> live rows would be deleted (guard: <share>). Nothing was written.` (`DeleteGuardError`, not retried) | The source lost more than the guard's share of a scope's live rows: a truncated download, or a real mass withdrawal | The failed run records no metadata. Measure the source as it is now and compare it with the `source_files` and `source_bytes` of earlier runs of that asset: in the session of [Looking inside the lakehouse](#looking-inside-the-lakehouse), `from mini_lakehouse.source import GhcnSource`, then `con.sql(GhcnSource("s3://noaa-ghcn-pds").year_files_sql(<year>))`, or `.reference_files_sql("ghcnd-stations.txt")` for a reference file. If the removal is real, sync that scope once with a higher share: the `lakehouse` resource's `max_delete_share` in the run config, or `LAKEHOUSE_MAX_DELETE_SHARE` ([EXERCISES.md](../EXERCISES.md) exercise 2 shows both). The climate job's guard reads the same setting, so set it for one command (`env LAKEHOUSE_MAX_DELETE_SHARE=<share> <command>`), not for the shell. |
 | `SourceError`: `year <y>: no source files: ...`, `the source is empty`, `... have a null key`, `duplicate keys in the source ...`, `... fall outside the scope ...`, `cannot read the source: ...`, `key column(s) missing from the source: ...` (not retried) | The source breaks a rule the sync checks before writing; or `GHCN_SOURCE_ROOT` points at the wrong place; or a past year has no files | Nothing was written. For missing years use `make backfill-all`. For a broken file at NOAA, the next republish may fix it: run again then. |
 | `TimeoutError: Another writer holds <path>/.lakehouse.lock; gave up after 600s.` | Another writer held the lock for 10 minutes ([who takes it](architecture.md#one-writer-at-a-time)) | `fuser -v .lakehouse.lock` lists the processes that have the file open: the writer and any waiting. Let it finish. Do not delete the lock file while a writer runs: a new file would let a second writer in (reasoning from how `flock` works). In a RAW asset, the retry policy retries this error up to three times ([postponed](postponed.md#smaller-items), M5). |
 | ``Run dbt as `uv run python -m mini_lakehouse.dbt_runtime <dbt args>`, not plain dbt: ...`` | `dbt` was run directly | Use the wrapper ([dbt.md](dbt.md#how-dbt-is-run)). |
@@ -637,6 +669,7 @@ echo "fs.ls /buckets/lakehouse" | docker compose exec -T seaweedfs weed shell   
 | `Binder Error: Table "<model>" does not have a column with name "<column>"` in a dbt build | A column was added to an incremental model | `uv run python -m mini_lakehouse.dbt_runtime build --full-refresh --select <model>+` ([dbt.md](dbt.md#adding-a-column-to-a-model)) |
 | `make up` fails, or the services are unhealthy | A service did not start | `docker compose ps` and `docker compose logs --tail 200 <service>`. `make down` then `make up` restarts them; the volumes stay. |
 | `SparkJobFailed: <job>.py was killed at the container's memory limit of 3g (exit 137). Raise LAKEHOUSE_SPARK_MEMORY, ...` (not retried) | The Spark container reached its memory limit and the kernel killed it | Raise `LAKEHOUSE_SPARK_MEMORY`, or lower `LAKEHOUSE_SPARK_HEAP` or `LAKEHOUSE_SPARK_CORES` ([Settings](#settings)), check the host's free memory, and run again. Killed climate-job reruns, seen on 2026-12-08 at a 1g limit, left no container and both tables at their last snapshot ([measurements](measurements.md#the-memory-limit-lowered-until-the-job-is-killed-2026-12-08)). The rest is reasoning, not seen: Iceberg commits a table's expiry before it deletes the files, so a table whose expiry had committed is correct, and the files not yet deleted are orphans, which a later run removes once they are old enough. The climate job writes each table in one commit, so a run killed during a `MERGE` leaves that table at its last snapshot. |
+| `ValueError: Refused: lakehouse is the main warehouse: the one-off options <options> replace its retention settings for this run, ...` from `make maintain` with `--apply` | `--older-than`, `--keep`, `--orphans-older-than` or `--tables` with `--apply`, and `LAKEHOUSE_WAREHOUSE` unset or `lakehouse` | Nothing was started. Check the warehouse: for another one, set `LAKEHOUSE_WAREHOUSE`. On `lakehouse`, add `--allow-main` only when the owner asked for that run ([Snapshot expiry and orphan files](#snapshot-expiry-and-orphan-files)). |
 | `Refused: the orphan cutoff <time> is less than 24 hours ago. ...` from `make maintain` | `--orphans-older-than`, or `LAKEHOUSE_ORPHAN_DAYS=0`, gave a cutoff less than 24 hours ago | Nothing was done. Give a cutoff at least a day ago: a file that a write still in progress has not committed yet would look like an orphan. |
 | `Refused: <table>: <n> of <m> rows would be deleted (guard: <share>). Nothing was written to it or to a later table. ...` from `make climate` or `make climate-check` (`SparkJobFailed`) | The change set of that table would delete more than `LAKEHOUSE_MAX_DELETE_SHARE` of its rows: most likely a wrong source warehouse (`LAKEHOUSE_CLIMATE_SOURCE`, or for the check `LAKEHOUSE_WAREHOUSE`) or a wrong target (`LAKEHOUSE_CLIMATE_WAREHOUSE`), or a source that lost rows | Nothing was written to that table, nor to a later one; an earlier table of the same run may have been merged. Check both warehouses and the source's rows. If the deletions are real, run again with `ARGS=--allow-mass-delete`, or `allow_mass_delete=True` in `climate()` ([The climate job](#the-climate-job)). |
 | `Refused: there is no table source.raw.ghcn_daily to read. ...` from `make climate` or `make climate-check` | The warehouse read as the source (`LAKEHOUSE_CLIMATE_SOURCE`; for the check, `LAKEHOUSE_WAREHOUSE`) has no `raw.ghcn_daily` | Nothing was written. Check the setting, and that the warehouse is loaded. |
@@ -668,8 +701,9 @@ Not covered because never seen: a DuckDB run that outlasts them
 every commit adds metadata files; every write adds data or delete files; compaction and full
 refreshes leave the files they replace; tables dropped with DuckDB and deleted warehouses leave
 all their files until they are reclaimed ([Reclaiming dead folders](#reclaiming-dead-folders));
-each integration test session leaves the empty directories of a `test_<hex>/` folder in the
-bucket, and no file. The files that only old snapshots reference, and orphan files, stay until
+an integration test session leaves no file, at most the empty directories of a `test_<hex>/`
+folder in the bucket ([measurements](measurements.md#a-test-session-leaves-no-file-2026-12-08)).
+The files that only old snapshots reference, and orphan files, stay until
 `make maintain ARGS=--apply` deletes them ([Snapshot expiry and orphan files](#snapshot-expiry-and-orphan-files)).
 Whatever is deleted, the disk space comes back only when SeaweedFS vacuums the volume
 ([Disk space and the vacuum](#disk-space-and-the-vacuum)).

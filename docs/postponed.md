@@ -117,7 +117,8 @@ Removing old table versions and the files only they point to.
   purge or carries no purge flag (Spark spec, section
   [6.6](superpowers/specs/2026-12-05-spark-second-engine-design.md#66-dropped-tables-and-the-catalogs-purge);
   `test_reclaim.py::test_duckdbs_drop_asks_for_no_purge_and_the_catalogs_does`). The integration
-  tests' teardown now drops every table with purge, and a session leaves no file.
+  tests' teardown now drops every table with purge, and a session leaves no file
+  ([measurements](measurements.md#a-test-session-leaves-no-file-2026-12-08)).
 - **Done, in the real bucket (2026-12-06 to 2026-12-08).** On the owner's word, the reclaim freed
   the 11 dead folders of `lakehouse`, 1,165,213,657 bytes (the tables of the first, failed
   default load), and the 120 folders of deleted warehouses, 98,125,044 bytes. Afterwards the

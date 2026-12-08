@@ -52,17 +52,21 @@ Breaking one of these breaks the project. The link after each gives the detail.
    values, and `macros/generate_schema_name.sql`. The dbt source makes `raw.ghcn_daily` the asset
    `raw/ghcn_daily`, the Python asset's key; renaming breaks the graph and
    `tests/unit/test_definitions.py`. [architecture.md](docs/architecture.md#assets-and-lineage)
-8. **Tests never read NOAA and never write to `lakehouse`.** They use the fixture
-   (`tests/support/ghcn_fixture.py`) and a throwaway warehouse `test_<8 hex>`; CI's jobs
-   `integration` and `spark` set `GHCN_SOURCE_ROOT=/nonexistent`.
+8. **Tests never read NOAA, never write to `lakehouse`, and never touch `lakehouse_full` or
+   `lakehouse_climate`.** They use the fixture (`tests/support/ghcn_fixture.py`) and a throwaway
+   warehouse `test_<8 hex>`, which is also the climate job's source and target in tests; CI's
+   jobs `integration` and `spark` set `GHCN_SOURCE_ROOT=/nonexistent`.
    [development.md](docs/development.md#tests)
 9. **Never write to `lakehouse_full`**: it is the evidence for the full-history measurement.
-   **Write to `lakehouse` only when the owner asks**: `docs/measurements.md` describes its state.
+   **Write to `lakehouse` and `lakehouse_climate` only when the owner asks**:
+   `docs/measurements.md` describes their state.
    `make load`, `compact`, `full-refresh`, `backfill`, `backfill-all`, `reclaim` and `maintain`
    (these two only with `ARGS=--apply`) and the dbt wrapper all use `lakehouse` unless
    `LAKEHOUSE_WAREHOUSE` says otherwise (`make backfill` and `backfill-all` also take
    `WAREHOUSE=`). `make climate` and `make climate-check` write to `lakehouse_climate`
-   (`LAKEHOUSE_CLIMATE_WAREHOUSE`) and only read `lakehouse_full` and `lakehouse`. Reads are fine.
+   (`LAKEHOUSE_CLIMATE_WAREHOUSE`) and only read `lakehouse_full` and `lakehouse`; `make climate`
+   holds the writer lock for its whole run, about 80 minutes
+   ([measurements](docs/measurements.md#the-climate-job-over-the-full-history)). Reads are fine.
 10. **No storage keys in clients.** DuckDB, in Python and in dbt, attaches without authorization
     and gets vended, per-table credentials from the catalog (`AUTHORIZATION_TYPE 'none'` in
     `lakehouse.attach`, which `connect` uses; `authorization_type: NONE` and `VENDED_CREDENTIALS`
@@ -109,12 +113,14 @@ make reclaim               # lists the dead folders of dropped tables (reads onl
                            # the catalog delete them; ARGS=--list-deleted, ARGS="--deleted-warehouse NAME"
 make maintain              # Spark: what snapshot expiry would free, and the orphan files (reads only);
                            # ARGS=--apply expires and removes; ARGS="--keep 1 --tables ns.t" for one run
+                           # (with --apply on lakehouse, refused unless ARGS also has --allow-main)
 make climate               # Spark: station_month and station_normal from lakehouse_full's RAW into
                            # lakehouse_climate, writing only what changed; ARGS=--explain also
                            # prints Spark's plan of the monthly query; refuses to delete more than
                            # LAKEHOUSE_MAX_DELETE_SHARE of a table unless ARGS=--allow-mass-delete
 make climate-check         # Spark's months from lakehouse's RAW into lakehouse_climate's namespace
-                           # climate_check, compared with lakehouse's fct_station_month
+                           # climate_check, compared with lakehouse's fct_station_month; takes
+                           # ARGS=--allow-mass-delete as make climate does
 uv run python -m mini_lakehouse.dbt_runtime build --select stg_ghcn__stations   # dbt, done right
 
 uv run pytest tests/integration/test_sync.py::test_unchanged_source_writes_nothing -m integration

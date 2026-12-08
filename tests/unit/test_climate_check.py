@@ -41,7 +41,8 @@ def test_equal_tables_do_not_differ(tables):
 
 
 def test_the_doubles_may_differ_by_a_billionth_of_their_size(tables):
-    # Spark's and DuckDB's averages can differ in the last digit (Spark spec, section 9.4).
+    # Neither engine promises the same last digit of an average, though none was seen to differ
+    # (Spark spec, sections 9.4 and 19).
     tables.execute("UPDATE spark SET avg_tmax_c = 29.0 * (1 + 1e-12), total_prcp_mm = 1.2 + 1e-15")
     assert differing(tables) == 0
     tables.execute("UPDATE spark SET avg_tmin_c = 23.3 * (1 + 1e-8)")

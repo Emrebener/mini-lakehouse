@@ -25,8 +25,10 @@ NAMESPACE = "climate_check"
 CLIMATE_CATALOG = "climate"
 # Compared exactly: the four day counts and the snow total, integers in both tables.
 EXACT = ("total_snow_mm", "days_with_tmax", "days_with_tmin", "days_with_prcp", "days_with_snow")
-# Compared within a relative tolerance: the doubles. Spark and DuckDB divide a decimal sum by its
-# count in different ways, so an average can differ in its last digit (Spark spec, section 9.4).
+# Compared within a relative tolerance: the doubles. They have not been seen to differ: over the
+# full history Spark's averages equalled DuckDB's bit for bit (docs/measurements.md, "Spark's
+# tables against DuckDB's"). Neither engine promises that, so the tolerance stays (Spark spec,
+# sections 9.4 and 19).
 CLOSE = ("avg_tmax_c", "avg_tmin_c", "total_prcp_mm")
 
 

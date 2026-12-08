@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
-from maintenance import orphan_files, read_plan, refuse_recent_orphans, report
+from maintenance import expire_snapshots, orphan_files, read_plan, refuse_recent_orphans, report
 
 # The three settings that the runner always passes.
 SETTINGS = ["--expire-days", "7", "--keep", "5", "--orphan-days", "3"]
@@ -29,6 +29,42 @@ class RecordingSpark:
     def sql(self, statement):
         self.statements.append(statement)
         return SimpleNamespace(collect=list)  # collect() returns [], no rows
+
+
+class ExpiringSpark(RecordingSpark):
+    """A RecordingSpark that answers every statement with the expiry procedure's one row of
+    counts."""
+
+    COUNTS = SimpleNamespace(
+        deleted_data_files_count=3,
+        deleted_position_delete_files_count=1,
+        deleted_equality_delete_files_count=0,
+        deleted_manifest_files_count=2,
+        deleted_manifest_lists_count=4,
+    )
+
+    def sql(self, statement):
+        self.statements.append(statement)
+        return SimpleNamespace(first=lambda: self.COUNTS)
+
+
+def test_expiry_sends_iceberg_the_cutoff_and_the_count_to_keep():
+    # Iceberg's own default is to keep 1 snapshot: without retain_last, the weekly schedule's
+    # keep of 5 would never reach the procedure.
+    spark = ExpiringSpark()
+    deleted = expire_snapshots(
+        spark, "raw.t", plan("--older-than", "2026-12-06T18:25:23.123456+00:00")
+    )
+    [statement] = spark.statements
+    assert statement.startswith("CALL lake.system.expire_snapshots(table => 'lake.raw.t', ")
+    assert "older_than => TIMESTAMP '2026-12-06 18:25:23.123000'" in statement  # to the ms
+    assert "retain_last => 5" in statement  # SETTINGS' --keep
+    assert deleted == {
+        "deleted_data_files": 3,
+        "deleted_delete_files": 1,
+        "deleted_manifests": 2,
+        "deleted_manifest_lists": 4,
+    }
 
 
 def test_a_recent_orphan_cutoff_is_refused_without_the_flag():

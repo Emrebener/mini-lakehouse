@@ -100,7 +100,8 @@ reclaim:
 
 # Spark's maintenance of LAKEHOUSE_WAREHOUSE: what snapshot expiry would free and the orphan files,
 # changing nothing; ARGS=--apply expires the snapshots and removes the orphan files, under the
-# writer lock. ARGS="--keep 1 --tables marts.fct_daily_weather" changes the retention for one run.
+# writer lock. ARGS="--keep 1 --tables marts.fct_daily_weather" changes the retention for one run;
+# with --apply on lakehouse that is refused unless ARGS also has --allow-main.
 maintain:
 	uv run python -m mini_lakehouse.spark_runtime maintain $(ARGS)
 

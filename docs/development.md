@@ -75,11 +75,11 @@ that fails its check still carries its result.
 | `maintenance.py` | Compaction; `python -m mini_lakehouse.maintenance` (`make compact`) |
 | `backfill.py` | `python -m mini_lakehouse.backfill` (`make backfill-all`) |
 | `dbt_runtime.py` | `check_driver`, `dbt_env`, `run_dbt`; `python -m mini_lakehouse.dbt_runtime` |
-| `spark_runtime.py` | `run_spark`, `spark_command`, `SparkJobFailed`: runs a job of `spark/jobs/` in the Compose service ([The Spark image](#the-spark-image)); `maintain`, which runs `spark/jobs/maintenance.py`; `python -m mini_lakehouse.spark_runtime maintain` (`make maintain`, [operations.md](operations.md#snapshot-expiry-and-orphan-files)); `climate`, which runs `spark/jobs/climate.py`; `python -m mini_lakehouse.spark_runtime climate` (`make climate`, [operations.md](operations.md#the-climate-job)) |
+| `spark_runtime.py` | `run_spark`, `spark_command`, `SparkJobFailed`: runs a job of `spark/jobs/` in the Compose service ([The Spark image](#the-spark-image)); `maintain`, which runs `spark/jobs/maintenance.py` (with `apply`, it refuses a one-off retention on the main warehouse unless `allow_main=True`); `python -m mini_lakehouse.spark_runtime maintain` (`make maintain`, [operations.md](operations.md#snapshot-expiry-and-orphan-files)); `climate`, which runs `spark/jobs/climate.py`; `python -m mini_lakehouse.spark_runtime climate` (`make climate`, [operations.md](operations.md#the-climate-job)) |
 | `climate_check.py` | `compare_station_months` and `differing_station_months` (Spark's `station_month` against dbt's `fct_station_month`, in DuckDB); `python -m mini_lakehouse.climate_check` (`make climate-check`) |
 | `catalog.py` | Lakekeeper's REST catalog and management API: `rest`, `management`, listing tables, views and namespaces (top-level; `child_namespaces` for those under one), `table_location`, `view_location`, `drop_table`, `register_table`, `create_namespace`, `delete_warehouse`, `CatalogError` |
 | `store.py` | Reads of SeaweedFS's filer through `weed shell`: `folder_bytes` and `folder_sizes` (`fs.du`, several folders in one call), `entries` (`fs.ls`), `metadata_files`, `to_filer_path` and `to_s3_uri` |
-| `reclaim.py` | `purge_tables` (drops every table of a warehouse with purge, so the catalog deletes its files; refuses the main warehouse unless `allow_main=True`), `warehouse_folder`; the pure `dead_folders` and `dead_prefixes`, `find_dead`, `find_deleted`, `reclaim`, `reclaim_deleted_warehouse`; `python -m mini_lakehouse.reclaim` (`make reclaim`, [operations.md](operations.md#reclaiming-dead-folders)) |
+| `reclaim.py` | `purge_tables` (drops every table of a warehouse with purge, so the catalog deletes its files; refuses the main and the climate warehouse unless `allow_main=True`), `warehouse_folder`; the pure `dead_folders` and `dead_prefixes`, `find_dead`, `find_deleted`, `reclaim`, `reclaim_deleted_warehouse`; `python -m mini_lakehouse.reclaim` (`make reclaim`, [operations.md](operations.md#reclaiming-dead-folders)) |
 | `dbt_project.py` | `DBT_PROJECT`, `dbt_resource`, `dbt_environment`, `prepare` |
 | `definitions.py` | The Dagster code location: loads `defs/` |
 | `defs/` | `ingestion.py`, `dbt.py`, `automation.py`, `maintenance.py`, `resources.py` ([architecture.md](architecture.md#dagster)) |
@@ -184,8 +184,10 @@ only TAVG, so no row), 4 in `fct_station_month` and 5 in `dim_station`.
   `reclaim(settings, apply=True)` frees the folders of tables that tests dropped with DuckDB,
   whose `DROP TABLE` asks for no purge ([operations.md](operations.md#reclaiming-dead-folders)).
   Then `delete_warehouse` deletes the warehouse: Lakekeeper refuses until it has finished every
-  purge, so it tries again each second. No file stays in the bucket. Empty folders can stay in
-  the filer.
+  purge, so it tries again each second. No file stays in the bucket
+  ([measurements](measurements.md#a-test-session-leaves-no-file-2026-12-08)). Empty folders can
+  stay in the filer. The warehouse is the climate job's target too, and `purge_tables` refuses
+  the climate warehouse, so the fixtures that call it on this warehouse pass `allow_main=True`.
 - `test_reclaim.py` makes warehouses of its own (`own_settings`, `throwaway_settings`) where a
   test must see no dead folder of another test.
 - The `lake` fixture drops every table with purge first (`purge_tables` without waiting), so each

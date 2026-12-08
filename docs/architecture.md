@@ -569,7 +569,9 @@ expiry of two tables of `lakehouse`
 table always keeps its newest `LAKEHOUSE_EXPIRE_KEEP` (default 5). An orphan is removed once it
 is `LAKEHOUSE_ORPHAN_DAYS` old (default 3, Iceberg's own default). So the files a compaction
 replaced are freed only when the older snapshots are past 7 days and the table has more than 5
-(reasoning from the rule). Time travel to an expired snapshot is gone for good.
+(reasoning from the rule). Time travel to an expired snapshot is gone for good. So on `lakehouse`,
+`maintain` refuses `--apply` with a one-off retention unless `--allow-main` is given
+([operations.md](operations.md#snapshot-expiry-and-orphan-files)).
 
 **Orphans newer than 24 hours.** A file that a write in progress has not committed yet looks
 like an orphan, so Iceberg's procedure refuses a cutoff less than 24 hours old. The job refuses it
@@ -585,7 +587,11 @@ PySpark's gateway to the JVM (`remove_recent_orphans`), the route the procedure'
 has two catalogs. It reads RAW through `source`, the warehouse `LAKEHOUSE_CLIMATE_SOURCE` names
 (default `lakehouse_full`), with metrics reporting off. It writes through `lake`, the warehouse
 `LAKEHOUSE_CLIMATE_WAREHOUSE` names (default `lakehouse_climate`). The runner refuses a target on
-the read-only list; the source may be on it.
+the read-only list; the source may be on it. What keeps the job from writing to `lakehouse_full`
+is its own code: it only reads through `source`, and the read-only list guards only the catalogs
+a job writes through. The credentials the catalog vends for a source table could write into that
+table's folder (reasoning: DuckDB's, from the same kind of load-table call, write a stray file in
+the tests, `vended_connection` in `tests/integration/conftest.py`), so the store does not.
 
 | Table | One row per | Columns |
 |---|---|---|
@@ -639,6 +645,8 @@ job's monthly half over the RAW of `LAKEHOUSE_WAREHOUSE` (default `lakehouse`), 
 namespace `climate_check` of `lakehouse_climate`. Then DuckDB compares it with that warehouse's
 `marts.fct_station_month`. Both come from the same RAW, so they must agree: the same
 station-months, the same counts and snow totals, and averages and precipitation totals within
-1e-9 relative. The two engines divide a decimal sum by its count in different ways, so an
-average can differ in its last digit. `tests/integration/test_spark_climate.py` runs the same
-comparison on the fixture.
+1e-9 relative. The averages have not been seen to differ: over the full history, Spark's
+`station_month` and the same aggregation in DuckDB were equal bit for bit in every row
+([measurements](measurements.md#sparks-tables-against-duckdbs)). The tolerance is kept because
+neither engine promises that. `tests/integration/test_spark_climate.py` runs the same comparison
+on the fixture.

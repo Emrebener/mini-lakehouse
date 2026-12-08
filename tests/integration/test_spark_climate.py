@@ -3,6 +3,10 @@ that writes nothing, a changed year followed row by row, the refusal without RAW
 refusal of a source that would empty a table.
 
 Source and target are both the test warehouse. Each `climate` call is a Spark run of about 30 s.
+The tests that leave RAW as BASE wrote it come first and share one load, one dbt build and one
+first run of the job (the module-scoped fixture `first_run`), in file order. The tests that change
+RAW come after them: `built` empties the warehouse first (the `lake` fixture), so a test that
+uses it must not come before a test that uses `first_run`.
 """
 
 import dataclasses
@@ -11,9 +15,10 @@ import pytest
 
 from mini_lakehouse import catalog
 from mini_lakehouse.climate_check import CLIMATE_CATALOG, differing_station_months
-from mini_lakehouse.lakehouse import attach, latest_snapshot_id
+from mini_lakehouse.lakehouse import attach, connect, latest_snapshot_id
+from mini_lakehouse.reclaim import purge_tables
 from mini_lakehouse.spark_runtime import SparkJobFailed, climate
-from tests.support.ghcn_fixture import CHANGED_2025, A, B, write_year
+from tests.support.ghcn_fixture import CHANGED_2025, A, B, make_source, write_year
 
 from .conftest import build, load_raw, sync_year
 
@@ -54,19 +59,39 @@ def table_format(con, table: str) -> dict:
     }
 
 
-@pytest.fixture
-def built(lake, src, test_settings):
-    """RAW loaded from BASE and dbt's models built; returns a callable that runs the climate job
-    from the test warehouse into itself, with the normals of 2024 to 2025."""
-    load_raw(lake, src)
-    build(test_settings, "staging", "marts")
-    return lambda **kw: climate(
-        test_settings,
-        source=test_settings.warehouse,
-        target=test_settings.warehouse,
+def run_climate(settings, **kw) -> dict:
+    """The climate job from the test warehouse into itself, with the normals of 2024 to 2025."""
+    return climate(
+        settings,
+        source=settings.warehouse,
+        target=settings.warehouse,
         normal_period=(2024, 2025),
         **kw,
     )
+
+
+@pytest.fixture(scope="module")
+def first_run(test_settings, tmp_path_factory):
+    """RAW loaded from BASE into the emptied warehouse, dbt's models built, and the job run once;
+    returns that run's result. For the tests that do not change RAW."""
+    # The session's warehouse is the climate job's target too, which purge_tables refuses.
+    purge_tables(test_settings, wait=False, allow_main=True)
+    con = connect(test_settings)
+    try:
+        load_raw(con, make_source(tmp_path_factory.mktemp("climate")))
+    finally:
+        con.close()
+    build(test_settings, "staging", "marts")
+    return run_climate(test_settings)
+
+
+@pytest.fixture
+def built(lake, src, test_settings):
+    """RAW loaded from BASE into the emptied warehouse and dbt's models built; returns a
+    callable that runs the climate job (run_climate). For the tests that change RAW."""
+    load_raw(lake, src)
+    build(test_settings, "staging", "marts")
+    return lambda **kw: run_climate(test_settings, **kw)
 
 
 def test_the_test_settings_keep_the_climate_job_in_the_test_warehouse(test_settings):
@@ -76,8 +101,8 @@ def test_the_test_settings_keep_the_climate_job_in_the_test_warehouse(test_setti
     assert test_settings.climate_warehouse == test_settings.warehouse
 
 
-def test_station_month_equals_dbts_month_fact(built, test_settings, connect_fresh):
-    result = built()
+def test_station_month_equals_dbts_month_fact(first_run, test_settings, connect_fresh):
+    result = first_run
     assert result["source_rows"] == 10  # BASE's rows in raw.ghcn_daily
     assert result["tables"]["station_month"] == {
         "created": True,
@@ -109,14 +134,41 @@ def test_station_month_equals_dbts_month_fact(built, test_settings, connect_fres
     assert c.execute(f"SELECT count(*) FROM {NORMAL}").fetchone() == (2,)
 
 
-def test_an_unchanged_rerun_writes_no_snapshot(built, connect_fresh):
-    built()
+def test_an_unchanged_rerun_writes_no_snapshot(first_run, test_settings, connect_fresh):
     heads = [latest_snapshot_id(connect_fresh(), t) for t in (MONTH, NORMAL)]
-    again = built()
+    again = run_climate(test_settings)
     nothing = {"created": False, "inserted": 0, "updated": 0, "deleted": 0, "snapshot_id": None}
     assert again["tables"]["station_month"] == nothing | {"rows": 4}
     assert again["tables"]["station_normal"] == nothing | {"rows": 2}
     assert [latest_snapshot_id(connect_fresh(), t) for t in (MONTH, NORMAL)] == heads
+
+
+def test_months_only_into_another_namespace(first_run, test_settings, connect_fresh):
+    result = run_climate(test_settings, namespace="climate_check", months_only=True)
+    assert list(result["tables"]) == ["station_month"]
+    assert "plan" not in result  # only with explain
+    assert connect_fresh().execute(
+        "SELECT count(*) FROM lake.climate_check.station_month"
+    ).fetchone() == (4,)
+
+
+def test_the_plan_of_the_monthly_query_is_in_the_result_when_asked(first_run, test_settings):
+    result = run_climate(test_settings, namespace="climate_check", months_only=True, explain=True)
+    plan = result["plan"]
+    # RAW read through the catalog `source`, then a shuffle for the station-days and one for the
+    # station-months.
+    assert "BatchScan source.raw.ghcn_daily" in plan
+    assert plan.count("Exchange hashpartitioning") == 2
+
+
+def test_the_comparison_notices_a_difference(first_run, con, connect_fresh):
+    # It changes Spark's table, so it is the last test to use `first_run`.
+    con.execute(
+        f"UPDATE {MONTH} SET days_with_tmax = days_with_tmax + 1 "
+        f"WHERE station_id = '{A}' AND month_start = DATE '2024-01-01'"
+    )
+    con.execute(f"DELETE FROM {MONTH} WHERE station_id = '{B}' AND month_start = DATE '2025-01-01'")
+    assert differing_station_months(connect_fresh(), MONTH, "lake.marts.fct_station_month") == 2
 
 
 def test_a_changed_year_is_followed_row_by_row(
@@ -139,23 +191,6 @@ def test_a_changed_year_is_followed_row_by_row(
     # B's lost its precipitation.
     normal = tables["station_normal"]
     assert (normal["inserted"], normal["updated"], normal["deleted"]) == (0, 2, 0)
-
-
-def test_months_only_into_another_namespace(built, connect_fresh):
-    result = built(namespace="climate_check", months_only=True)
-    assert list(result["tables"]) == ["station_month"]
-    assert "plan" not in result  # only with explain
-    assert connect_fresh().execute(
-        "SELECT count(*) FROM lake.climate_check.station_month"
-    ).fetchone() == (4,)
-
-
-def test_the_plan_of_the_monthly_query_is_in_the_result_when_asked(built):
-    plan = built(namespace="climate_check", months_only=True, explain=True)["plan"]
-    # RAW read through the catalog `source`, then a shuffle for the station-days and one for the
-    # station-months.
-    assert "BatchScan source.raw.ghcn_daily" in plan
-    assert plan.count("Exchange hashpartitioning") == 2
 
 
 def test_a_source_that_would_empty_a_table_is_refused_unless_allowed(
@@ -190,15 +225,3 @@ def test_a_source_without_raw_fails_and_writes_nothing(lake, test_settings):
     with pytest.raises(SparkJobFailed, match="Refused: there is no table source.raw.ghcn_daily"):
         climate(test_settings, source=test_settings.warehouse, target=test_settings.warehouse)
     assert "climate" not in catalog.namespaces(test_settings)
-
-
-def test_the_comparison_notices_a_difference(built, lake, connect_fresh):
-    built()
-    lake.execute(
-        f"UPDATE {MONTH} SET days_with_tmax = days_with_tmax + 1 "
-        f"WHERE station_id = '{A}' AND month_start = DATE '2024-01-01'"
-    )
-    lake.execute(
-        f"DELETE FROM {MONTH} WHERE station_id = '{B}' AND month_start = DATE '2025-01-01'"
-    )
-    assert differing_station_months(connect_fresh(), MONTH, "lake.marts.fct_station_month") == 2

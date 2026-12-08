@@ -71,7 +71,8 @@ def churned(test_settings, tmp_path_factory):
     """Fixture data after a changed year, a second dbt build and a DuckDB compaction of
     raw.ghcn_daily, plus two kinds of orphans: the files DuckDB's own expiry cut loose in
     stg_ghcn__observations, and a stray file written into fct_daily_weather's folder."""
-    purge_tables(test_settings, wait=False)
+    # The session's warehouse is the climate job's target too, which purge_tables refuses.
+    purge_tables(test_settings, wait=False, allow_main=True)
     root = tmp_path_factory.mktemp("churned")
     src = make_source(root)
     con = connect(test_settings)
@@ -151,18 +152,31 @@ def test_an_unknown_table_fails_before_anything_expires(churned, test_settings, 
     assert len(snapshot_ids(con, "raw.ghcn_daily")) == 4
 
 
-def test_a_snapshot_committed_at_the_cutoff_stays(churned, test_settings, con, connect_fresh):
-    # keep 1 alone would leave one snapshot; the cutoff at the third one's commit time leaves two.
-    # So the cutoff reaches Iceberg as the audit reads it, to the millisecond.
+def test_keep_holds_back_the_newest_snapshots(churned, test_settings, connect_fresh):
+    # A cutoff of now lets every snapshot but the newest `keep` go. Iceberg's own default keeps
+    # 1, so this fails unless keep 3 reaches the procedure: only the oldest of the 4 expires.
     table = "raw.ghcn_daily"
-    commits = con.execute(
-        f"SELECT timestamp_ms FROM iceberg_snapshots(lake.{table}) ORDER BY sequence_number"
+    result = maintain(test_settings, apply=True, older_than=NOW(), keep=3, tables=[table])
+    [raw] = result["tables"]
+    assert (raw["snapshots_before"], raw["snapshots_after"]) == (4, 3)
+    assert snapshot_ids(connect_fresh(), table) == churned.snapshots[table][1:]
+    assert raw["deleted_data_files"] + raw["deleted_delete_files"] == raw["predicted_files"]
+
+
+def test_a_snapshot_committed_at_the_cutoff_stays(churned, test_settings, con, connect_fresh):
+    # The test before left the last 3 of the 4 snapshots. keep 1 alone would leave one; the
+    # cutoff at the third one's commit time leaves two. So the cutoff reaches Iceberg as the
+    # audit reads it, to the millisecond.
+    table = "raw.ghcn_daily"
+    [(committed,)] = con.execute(
+        f"SELECT timestamp_ms FROM iceberg_snapshots(lake.{table}) "
+        f"WHERE snapshot_id = {churned.snapshots[table][2]}"
     ).fetchall()
-    third = commits[2][0].replace(tzinfo=UTC)  # TIMESTAMP_MS has no zone; its value is UTC
+    third = committed.replace(tzinfo=UTC)  # TIMESTAMP_MS has no zone; its value is UTC
     before = table_files(con, table)
     result = maintain(test_settings, apply=True, older_than=third, keep=1, tables=[table])
     [raw] = result["tables"]
-    assert (raw["snapshots_before"], raw["snapshots_after"]) == (4, 2)
+    assert (raw["snapshots_before"], raw["snapshots_after"]) == (3, 2)
     assert snapshot_ids(connect_fresh(), table) == churned.snapshots[table][2:]
     gone = before - table_files(connect_fresh(), table)
     assert {f for f in gone if f.endswith(".parquet")} == set(raw["predicted_paths"])
@@ -235,5 +249,5 @@ def test_a_table_that_was_never_written_is_reported_with_no_snapshot(lake, test_
     lake.execute("CREATE TABLE lake.e.never_written (x INTEGER)")
     result = maintain(test_settings, apply=True, older_than=NOW(), keep=1)
     assert by_table(result)["e.never_written"]["snapshots_before"] == 0
-    purge_tables(test_settings)
+    purge_tables(test_settings, allow_main=True)  # the climate job's target too, as in `churned`
     assert maintain(test_settings)["tables"] == []  # a warehouse with no table

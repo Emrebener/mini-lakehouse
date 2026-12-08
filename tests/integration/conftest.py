@@ -85,6 +85,9 @@ def test_settings(tmp_path_factory) -> Settings:
     with DuckDB, which asks for no purge, are reclaimed. Lakekeeper deletes a warehouse only once
     it has finished purging, those of the `lake` fixture included, so its folder then holds no
     file. Empty directories can stay in the filer.
+
+    The warehouse is the climate job's target too, so purge_tables, which refuses the climate
+    warehouse, needs allow_main=True for it.
     """
     name = f"test_{uuid.uuid4().hex[:8]}"
     create_warehouse(name)
@@ -101,7 +104,7 @@ def test_settings(tmp_path_factory) -> Settings:
         yield settings
     finally:
         try:
-            purge_tables(settings)
+            purge_tables(settings, allow_main=True)  # the climate warehouse here: see above
             reclaim(settings, apply=True)
         finally:
             delete_warehouse(name)
@@ -121,7 +124,7 @@ def lake(test_settings, con):
     It does not wait: the catalog deletes the files in the background, and new tables get new
     folders.
     """
-    purge_tables(test_settings, wait=False)
+    purge_tables(test_settings, wait=False, allow_main=True)  # the climate warehouse here
     return con
 
 

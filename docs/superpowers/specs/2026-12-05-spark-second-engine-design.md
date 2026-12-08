@@ -1013,3 +1013,29 @@ was found, how, and the task of the plan.
   (`test_a_source_that_would_empty_a_table_is_refused_unless_allowed`). The integration tests'
   settings already allow any share for the sync, so the changed-year test (1 of 4 rows deleted)
   passes unchanged; the new test lowers the share to the default.
+- **The comparison's tolerance, kept** (final review; section 9.4): the averages turned out
+  equal. Over the full history, Spark's `station_month` and the same aggregation in DuckDB were
+  equal bit for bit in all 39,185,918 rows
+  ([measurements](../../measurements.md#sparks-tables-against-duckdbs)), and the real-data
+  cross-check found 0 station-months that differ. The doubles are still compared within 1e-9
+  relative, because neither engine promises the same last digit. Section 9.4 let the builder
+  tighten the tolerance; whether to do so is now the owner's call.
+- **Two more refusals** (final review; adds to sections 8 and 10). With `apply` on `lakehouse`,
+  `maintain` refuses a one-off retention (`older_than`, `keep`, `orphans_older_than` or `tables`)
+  unless `allow_main=True` (`--allow-main`), as `purge_tables` and `make backfill-all` refuse the
+  main warehouse: an exercise's cutoff of now with `keep` 1, pasted into a session on `lakehouse`,
+  would have expired all but one of `raw.ghcn_daily`'s 36 snapshots for good (reasoning from the
+  rule). The weekly schedule and a plain `--apply` pass no override and are not affected
+  (`test_a_one_off_retention_on_the_main_warehouse_is_refused_unless_allowed`,
+  `test_the_retention_settings_and_a_dry_run_on_the_main_warehouse_need_no_flag`).
+  `purge_tables` now also refuses the climate warehouse (`settings.climate_warehouse`), and the
+  same flag lets it through (`test_purge_tables_refuses_the_climate_warehouse_unless_allowed`).
+  In the tests the throwaway warehouse is the climate job's target as well, so the fixtures that
+  purge it pass the flag.
+- **The Spark tests' runs** (final review; section 13's "about eight runs"): the Spark
+  integration tests start 22 Spark containers, one per Spark run, not about eight. Most tests
+  check what one run does, so they need a run of their own; the two larger modules share their
+  setup through module-scoped fixtures (`churned`, and since the final review `first_run` in the
+  climate module, for the tests that leave RAW as it is). On the measured machine the 25 tests
+  took 543.10 s; on GitHub the `spark` job took 11 min 42 s at baf1438, within its 20 minutes
+  ([measurements](../../measurements.md#the-spark-image-the-test-suites-and-ci)).

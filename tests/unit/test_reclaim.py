@@ -290,6 +290,21 @@ def test_purge_tables_refuses_the_main_warehouse_unless_allowed(no_catalog, S):
         reclaim.purge_tables(main, allow_main=True)
 
 
+def test_purge_tables_refuses_the_climate_warehouse_unless_allowed(no_catalog, S):
+    # Its tables come from an 80-minute run of the climate job over the full history.
+    climate = dataclasses.replace(
+        S, warehouse="lakehouse_climate", climate_warehouse="lakehouse_climate"
+    )
+    with pytest.raises(ValueError, match="climate warehouse.*allow_main=True"):
+        reclaim.purge_tables(climate)
+    with pytest.raises(AssertionError, match="the catalog was called"):  # it went on to the catalog
+        reclaim.purge_tables(climate, allow_main=True)
+    # The setting names the climate warehouse, whatever its name.
+    other = dataclasses.replace(S, warehouse="w1", climate_warehouse="w1")
+    with pytest.raises(ValueError, match="climate warehouse"):
+        reclaim.purge_tables(other)
+
+
 def test_purge_tables_timeout_names_the_folder_that_did_not_empty(monkeypatch, S):
     monkeypatch.setattr(reclaim.catalog, "views", lambda s: [])
     monkeypatch.setattr(reclaim.catalog, "tables", lambda s: [("d", "emptied"), ("d", "stuck")])
@@ -339,6 +354,33 @@ def test_list_deleted_points_each_folder_at_the_deleted_warehouse_mode(monkeypat
         "(reclaim it with --deleted-warehouse test_0064e624 --apply)"
     ) in out
     assert "by hand" not in out
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        ValueError("Refused: lakehouse is a live warehouse, or the folder of one."),
+        RuntimeError("Refused: the namespace reclaim already exists in w1."),
+        ReadOnlyWarehouse("Refused: the read-only list holds lakehouse_full."),
+    ],
+)
+def test_the_command_prints_a_refusal_as_one_line_and_exits_2(monkeypatch, capsys, refusal):
+    def refuse(settings, *, apply):
+        raise refusal
+
+    monkeypatch.setattr(reclaim, "reclaim", refuse)
+    assert reclaim.main(["--apply"]) == 2
+    assert capsys.readouterr().err.splitlines() == [str(refusal)]  # no traceback
+
+
+def test_the_command_prints_its_own_refusal_of_a_read_only_warehouse(monkeypatch, S, capsys):
+    full = dataclasses.replace(S, warehouse="lakehouse_full")
+    monkeypatch.setattr(reclaim.Settings, "from_env", lambda: full)
+    assert reclaim.main(["--apply"]) == 2
+    assert capsys.readouterr().err == (
+        "Refused: the read-only list (LAKEHOUSE_READ_ONLY_WAREHOUSES) holds lakehouse_full. "
+        "Nothing was changed.\n"
+    )
 
 
 def test_read_only_warehouse_is_still_importable_from_the_spark_runtime():

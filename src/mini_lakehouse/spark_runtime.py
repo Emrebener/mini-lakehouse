@@ -10,7 +10,7 @@ A job prints its result once, as one line: RESULT_PREFIX and a JSON object. It p
 end, or just before a final check that may fail the job, so a failed job's output still holds it.
 
     python -m mini_lakehouse.spark_runtime maintain [--apply] [--older-than ISO_TIME] [--keep N]
-        [--orphans-older-than ISO_TIME] [--tables NS.TABLE[,NS.TABLE...]]
+        [--orphans-older-than ISO_TIME] [--tables NS.TABLE[,NS.TABLE...]] [--allow-main]
     python -m mini_lakehouse.spark_runtime climate [--explain] [--allow-mass-delete]
 """
 
@@ -24,7 +24,7 @@ from contextlib import nullcontext
 from datetime import UTC, datetime
 
 from mini_lakehouse.lakehouse import writer_lock
-from mini_lakehouse.settings import REPO_ROOT, ReadOnlyWarehouse, Settings
+from mini_lakehouse.settings import MAIN_WAREHOUSE, REPO_ROOT, ReadOnlyWarehouse, Settings
 
 SPARK_ENV_MARKER = "LAKEHOUSE_SPARK_RUNTIME"
 # The catalog as the container sees it, on the Compose network.
@@ -218,6 +218,7 @@ def maintain(
     orphans_older_than: datetime | None = None,
     allow_recent_orphans: bool = False,
     tables: Sequence[str] | None = None,
+    allow_main: bool = False,
 ) -> dict:
     """Run spark/jobs/maintenance.py on `settings.warehouse` and return its result.
 
@@ -228,7 +229,28 @@ def maintain(
     `orphans_older_than` change it for this run only. `tables` (`namespace.name`) limits the run
     to those; none means every table. `allow_recent_orphans` lets an orphan cutoff newer than 24
     hours through: for the tests and the practice measurement only.
+
+    With `apply` on the main warehouse, any of `older_than`, `keep`, `orphans_older_than` and
+    `tables` is refused before anything starts, unless `allow_main`: the snapshots a one-off
+    retention lets go there are gone for good. The retention settings alone need no flag.
     """
+    overrides = [
+        name
+        for name, given in (
+            ("older_than", older_than is not None),
+            ("keep", keep is not None),
+            ("orphans_older_than", orphans_older_than is not None),
+            ("tables", bool(tables)),
+        )
+        if given
+    ]
+    if apply and overrides and settings.warehouse == MAIN_WAREHOUSE and not allow_main:
+        raise ValueError(
+            f"Refused: {MAIN_WAREHOUSE} is the main warehouse: the one-off options "
+            f"{', '.join(overrides)} replace its retention settings for this run, and the "
+            "snapshots that expire are gone for good. Pass allow_main=True (--allow-main) if you "
+            "mean it. Nothing was started."
+        )
     args = ["--expire-days", str(settings.expire_days), "--keep", str(settings.expire_keep)]
     args += ["--orphan-days", str(settings.orphan_days)]
     # A one-off value comes after the setting's: the job's argparse keeps the last one.
@@ -300,36 +322,44 @@ def _count(number: int, noun: str) -> str:
     return f"{number} {noun}" + ("" if number == 1 else "s")
 
 
+def _freed(files: int, size: int, orphans: int, *, applied: bool) -> str:
+    """What expiry and the orphan removal freed, or would free in a dry run: the part that a
+    table's line and the total share."""
+    if applied:
+        frees, removal = "expiry freed", "removed"
+    else:
+        frees, removal = "expiry would free", "to remove"
+    return (
+        f"{frees} {_count(files, 'file')}, {size:,} bytes; "
+        f"{_count(orphans, 'orphan file')} {removal}"
+    )
+
+
 def maintenance_line(table: dict, *, applied: bool) -> str:
     """One table's line of a maintenance result, as `make maintain` prints it."""
-    frees = "expiry freed" if applied else "expiry would free"
-    removal = "removed" if applied else "to remove"
     if applied:
         snapshots = f"{table['snapshots_before']} -> {table['snapshots_after']} snapshots"
     else:
         snapshots = _count(table["snapshots_before"], "snapshot")
-    return (
-        f"{table['table']}: {snapshots}; {frees} {_count(table['predicted_files'], 'file')}, "
-        f"{table['predicted_bytes']:,} bytes; "
-        f"{_count(len(table['orphans']), 'orphan file')} {removal}"
+    freed = _freed(
+        table["predicted_files"], table["predicted_bytes"], len(table["orphans"]), applied=applied
     )
+    return f"{table['table']}: {snapshots}; {freed}"
 
 
 def print_maintenance(result: dict) -> None:
     """One line per table of a maintenance result, then the total."""
     applied = result["applied"]
-    frees = "expiry freed" if applied else "expiry would free"
-    removal = "removed" if applied else "to remove"
     for table in result["tables"]:
         print(maintenance_line(table, applied=applied))
-    files = sum(table["predicted_files"] for table in result["tables"])
-    size = sum(table["predicted_bytes"] for table in result["tables"])
-    orphans = sum(len(table["orphans"]) for table in result["tables"])
-    note = "" if applied else " A dry run: nothing was changed (--apply deletes them)."
-    print(
-        f"Total, {_count(len(result['tables']), 'table')}: {frees} {_count(files, 'file')}, "
-        f"{size:,} bytes; {_count(orphans, 'orphan file')} {removal}.{note}"
+    freed = _freed(
+        sum(table["predicted_files"] for table in result["tables"]),
+        sum(table["predicted_bytes"] for table in result["tables"]),
+        sum(len(table["orphans"]) for table in result["tables"]),
+        applied=applied,
     )
+    note = "" if applied else " A dry run: nothing was changed (--apply deletes them)."
+    print(f"Total, {_count(len(result['tables']), 'table')}: {freed}.{note}")
 
 
 def climate_line(name: str, table: dict) -> str:
@@ -414,6 +444,14 @@ def main(argv: Sequence[str]) -> int:
     maintenance.add_argument(
         "--tables", metavar="NS.TABLE[,NS.TABLE...]", help="only these tables (default: every one)"
     )
+    maintenance.add_argument(
+        "--allow-main",
+        action="store_true",
+        help=(
+            f"allow --apply with any of the four options above on {MAIN_WAREHOUSE}, the main "
+            "warehouse (refused by default)"
+        ),
+    )
     args = parser.parse_args(argv)
     if args.job == "climate":
         print_climate(
@@ -431,6 +469,7 @@ def main(argv: Sequence[str]) -> int:
         keep=args.keep,
         orphans_older_than=args.orphans_older_than,
         tables=args.tables.split(",") if args.tables else None,
+        allow_main=args.allow_main,
     )
     print_maintenance(result)
     return 0

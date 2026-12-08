@@ -195,6 +195,8 @@ def test_weekly_spark_maintenance_runs_an_hour_after_compaction():
     schedule = defs.resolve_schedule_def("weekly_spark_maintenance")
     assert schedule.job_name == "spark_maintenance_job"
     assert schedule.cron_schedule == "0 4 * * 0" and schedule.execution_timezone == "UTC"
+    # Off until the owner switches it on in the UI: that is the owner's go for expiry on lakehouse.
+    assert schedule.default_status == dg.DefaultScheduleStatus.STOPPED
 
 
 def test_the_op_applies_and_never_holds_the_lock_itself(monkeypatch, tmp_path):

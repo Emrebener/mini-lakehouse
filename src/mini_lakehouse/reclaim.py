@@ -176,14 +176,21 @@ def purge_tables(
     Returns the number of tables dropped. With `wait`, polls until the folders of those tables
     hold 0 bytes (their locations are read before the drop). It does not wait for the folders of
     tables dropped earlier: with purge, the catalog may still be deleting them; without, they
-    stay. Refuses a warehouse on the read-only list, and the main warehouse unless `allow_main`.
-    Takes no lock: the caller makes sure that nothing else writes to the warehouse.
+    stay. Refuses a warehouse on the read-only list. Refuses the main warehouse and the climate
+    warehouse (`settings.climate_warehouse`) unless `allow_main`: the flag covers both. Takes no
+    lock: the caller makes sure that nothing else writes to the warehouse.
     """
     _refuse_read_only(settings.warehouse, settings)
     if settings.warehouse == MAIN_WAREHOUSE and not allow_main:
         raise ValueError(
             f"Refused: {MAIN_WAREHOUSE} is the main warehouse, and this deletes every table in "
             "it with its files. Pass allow_main=True if you mean it. Nothing was changed."
+        )
+    if settings.warehouse == settings.climate_warehouse and not allow_main:
+        raise ValueError(
+            f"Refused: {settings.warehouse} is the climate warehouse "
+            "(LAKEHOUSE_CLIMATE_WAREHOUSE), and this deletes every table in it with its files. "
+            "Pass allow_main=True if you mean it. Nothing was changed."
         )
     for namespace, view in catalog.views(settings):
         catalog.drop_view(settings, namespace, view)
@@ -375,7 +382,17 @@ def main(argv: Sequence[str]) -> int:
     args = parser.parse_args(argv)
     if args.list_deleted and (args.apply or args.deleted_warehouse):
         parser.error("--list-deleted takes neither --apply nor --deleted-warehouse")
-    settings = Settings.from_env()
+    try:
+        return _command(args, Settings.from_env())
+    except (ValueError, RuntimeError) as err:
+        # The refusals, ReadOnlyWarehouse included, and the catalog's and the filer's errors
+        # (CatalogError, StoreError) are RuntimeErrors or ValueErrors: their message is enough.
+        print(err, file=sys.stderr)
+        return 2
+
+
+def _command(args: argparse.Namespace, settings: Settings) -> int:
+    """What `main` runs once the arguments are checked."""
     if args.list_deleted:
         _report(find_deleted(), "folders of deleted warehouses", deleted=True)
         return 0

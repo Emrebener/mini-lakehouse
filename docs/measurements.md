@@ -736,7 +736,8 @@ as they were.
 | The reclaim of the deleted warehouses' folders | 2026-12-06 18:28 to 2026-12-08 11:42, in two runs | see below | 1,233,624,595 | 12,098,206,627 |
 
 - **The expiry:** `make maintain ARGS="--apply --keep 1 --older-than 2026-12-06T18:25:23Z --tables
-  marts.fct_daily_weather,staging.stg_ghcn__observations"`. The audit two hours earlier, the same
+  marts.fct_daily_weather,staging.stg_ghcn__observations"`, as run then; `--allow-main`, which
+  this command now needs on `lakehouse`, came later. The audit two hours earlier, the same
   command without `--apply`, predicted 2 files and 839,567,050 bytes. The run freed exactly
   those: the first build's file of `fct_daily_weather` (491,639,730 bytes) and of
   `stg_ghcn__observations` (347,927,320 bytes). Both tables went from 2 snapshots to 1, and no
@@ -767,12 +768,14 @@ as they were.
 
 ### The memory limit, lowered until the job is killed (2026-12-08)
 
-Run on 2026-12-08 between 12:36 and 14:00 UTC, on the same machine, while writing
-[EXERCISES.md](../EXERCISES.md) exercise 12. The job: the climate job from `lakehouse`'s RAW (only
-read) into a practice warehouse that already held its two tables, so every run was a rerun that
-writes nothing, with 2 cores. Two rounds: the first ran `make climate` with
-`LAKEHOUSE_CLIMATE_SOURCE=lakehouse`, `LAKEHOUSE_CLIMATE_WAREHOUSE=practice` and the settings
-below, timed with `/usr/bin/time`; the second called `climate(...)` from a Python session with
+Run on 2026-12-08 between 12:35 and 14:00 UTC, on the same machine, while writing
+[EXERCISES.md](../EXERCISES.md) exercise 12. The row of the defaults is from an earlier rerun
+for exercise 11, made the same way as the first round below, that ended at 12:12:05 UTC. The
+job: the climate job from `lakehouse`'s RAW (only read) into a practice warehouse that already
+held its two tables, so every run was a rerun that writes nothing, with 2 cores. Two rounds: the
+first ran `make climate` with `LAKEHOUSE_CLIMATE_SOURCE=lakehouse`,
+`LAKEHOUSE_CLIMATE_WAREHOUSE=practice` and the settings below, timed with `/usr/bin/time`; the
+second called `climate(...)` from a Python session with
 `dataclasses.replace(settings, ...)`, timed around the call. The Spark container's memory was
 sampled with `docker stats --no-stream` in a loop with a 5-second pause, about every 7 seconds,
 so a peak between samples is missed.
@@ -801,7 +804,8 @@ so a peak between samples is missed.
 - **Where the 512m-heap runs died** is not known: the runner's error carries the job's last
   lines, and those were start-up lines. That the smaller heap only delayed the kill suggests that
   memory outside the heap grew past the limit (reasoning, not measured).
-- Each result was seen two or three times, on this machine only.
+- Each result but the defaults' was seen two or three times, the defaults' once, on this machine
+  only.
 
 ### The Spark image, the test suites and CI
 
@@ -818,6 +822,41 @@ so a peak between samples is missed.
     Spark containers, one at a time, which used between 176 and 1,517 MiB.
 - **CI,** run 47610432464 on GitHub at commit 88a6a86, 2026-12-06: `unit` 27 s, `integration`
   4 min 59 s, `spark` 7 min 29 s (each job from its start to its end).
+- **The suites again, 2026-12-08,** after the final review's fixes, each run alone on this
+  machine, pytest's own times. The figures above, of 2026-12-06, are the earlier sample.
+  - unit (`make test`): 173 passed in 6.06 s;
+  - in the image (`make test-spark`): 35 passed in 31.85 s;
+  - integration without Spark (`-m "integration and not spark"`): 66 passed in 176.49 s;
+  - integration with Spark (`-m "integration and spark"`): 25 passed in 543.10 s. They started
+    22 Spark containers, one at a time, counted with
+    `docker events --filter type=container --filter event=start` streaming during the run.
+- **The `spark` CI job as tests were added,** each job from its start to its end: 10 min 1 s at
+  3f4435b (run 47670795275, 2026-12-06), 10 min 22 s at e44d0b6 (run 48066479003, 2026-12-08)
+  and 11 min 42 s at baf1438 (run 48080380214, 2026-12-08), within its 20-minute limit.
+
+### A test session leaves no file (2026-12-08)
+
+The bucket's top-level folders were listed before and after one integration test session, and
+the session's folder was measured after its teardown. The store was only read, through
+SeaweedFS's shell:
+
+```bash
+printf 'fs.ls /buckets/lakehouse\nfs.du /buckets/lakehouse\n' | docker compose exec -T seaweedfs weed shell
+uv run pytest tests/integration/test_sync.py -m integration -q
+printf 'fs.ls /buckets/lakehouse\nfs.du /buckets/lakehouse\n' | docker compose exec -T seaweedfs weed shell
+printf 'fs.du /buckets/lakehouse/test_98f1b713\nfs.tree /buckets/lakehouse/test_98f1b713\n' | docker compose exec -T seaweedfs weed shell
+```
+
+- **The session,** from 15:28:02 to 15:28:17 UTC: 9 passed in 11.05 s, in the throwaway warehouse
+  `test_98f1b713`.
+- **The top-level folders** afterwards were those of before and `test_98f1b713`. The bucket held
+  11,629,207,293 bytes before and after.
+- **`test_98f1b713` after the teardown:** `fs.du` gave 0 bytes and `fs.tree` "37 directories, 0
+  files". The catalog's warehouses were `lakehouse`, `lakehouse_climate` and `lakehouse_full`.
+- The same module, run a minute earlier, left the same: `test_9ef8a37b`, 0 bytes, 37
+  directories, 0 files. Four sessions of the Spark modules earlier that day left no top-level
+  folder at all; why the filer keeps a session's empty directories one time and not another is
+  not known. Three older `test_<hex>` folders, from sessions before that day, held 0 bytes too.
 
 ### Not measured on 2026-12-06
 

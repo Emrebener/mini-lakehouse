@@ -377,6 +377,12 @@ Smaller decisions, each with a test:
   Tests: `tests/unit/test_spark_runtime.py::test_maintain_passes_the_retention_settings_and_writes_only_when_applying`,
   `tests/unit/test_reclaim.py::test_the_command_only_lists_unless_given_apply`, and
   `spark/tests/test_maintenance.py::test_the_orphan_step_lists_only_without_apply`.
+- **A one-off retention on `lakehouse` needs a flag.** With `--apply` on the main warehouse,
+  `--older-than`, `--keep`, `--orphans-older-than` and `--tables` are refused unless
+  `--allow-main` is given too: a cutoff of now pasted into the wrong session would expire its
+  snapshots for good. The weekly schedule and a plain `--apply` use the retention settings.
+  Tests: `test_spark_runtime.py::test_a_one_off_retention_on_the_main_warehouse_is_refused_unless_allowed`
+  and `::test_the_retention_settings_and_a_dry_run_on_the_main_warehouse_need_no_flag`.
 - **`lakehouse_full` is read-only in code.** A Spark job that writes, and the reclaim, refuse the
   warehouses on `LAKEHOUSE_READ_ONLY_WAREHOUSES`, by default `lakehouse_full`.
   Tests: `test_spark_runtime.py::test_a_writing_job_refuses_a_read_only_warehouse_before_anything_runs`
@@ -461,8 +467,9 @@ SeaweedFS vacuums its volumes.
     ([measurements](docs/measurements.md#the-cross-check-against-dbt-on-real-data)).
   - **No folder of a deleted warehouse any more:** the reclaim freed all 120 (next paragraph).
     The bucket then held 11,629,207,293 bytes, exactly the folders of the three warehouses. An
-    integration test session leaves no file in the bucket, only empty directories
-    ([development.md](docs/development.md#the-test-warehouse)).
+    integration test session leaves no file in the bucket, at most empty directories
+    ([development.md](docs/development.md#the-test-warehouse);
+    [measurements](docs/measurements.md#a-test-session-leaves-no-file-2026-12-08)).
 
 **The state of `lakehouse` on 2026-12-08.** On the owner's word, it was maintained once by hand and
 its dead folders were reclaimed, both on 2026-12-06; the bucket's other dead folders followed
@@ -543,7 +550,7 @@ Other limitations:
 | `make full-refresh` | Rebuilds every dbt model from scratch, for example after a large backfill: a first build is a plain insert, and merging is slow per row. dbt builds each model into a new table, swaps it in by renaming, and drops the old table: the model's snapshot history starts again. dbt drops the old table through DuckDB, which asks for no purge, so its folder stays in the store until `make reclaim ARGS=--apply` (reasoning from DuckDB's drop, not checked after a full refresh). Run so far only on the test fixture, not on the default years ([measurements](docs/measurements.md#dbt-build---full-refresh-on-the-test-fixture)). |
 | `make compact` | Compacts the tables that have a partition past a threshold (see [Known limitations](#known-limitations)) and prints why. `ARGS=--all` compacts every maintained table. |
 | `make spark-image` | Builds the Spark image `mini-lakehouse-spark` from `spark/Dockerfile`. `make setup` does not build it: the DuckDB pipeline works without it. |
-| `make maintain` | Spark: prints, per table, what snapshot expiry would free and the orphan files, and changes nothing. `ARGS=--apply` expires the snapshots and removes the orphan files, under the writer lock. `ARGS="--keep 1 --tables marts.fct_daily_weather"` changes the retention for one run. |
+| `make maintain` | Spark: prints, per table, what snapshot expiry would free and the orphan files, and changes nothing. `ARGS=--apply` expires the snapshots and removes the orphan files, under the writer lock. `ARGS="--keep 1 --tables marts.fct_daily_weather"` changes the retention for one run; with `--apply` on `lakehouse` that is refused unless `ARGS` also has `--allow-main`. |
 | `make reclaim` | Lists the folders that tables dropped with DuckDB left in the warehouse's prefix, and changes nothing. `ARGS=--apply` has the catalog delete them. `ARGS=--list-deleted` lists the folders of deleted warehouses, and `ARGS="--deleted-warehouse NAME --apply"` has the catalog delete one's. |
 | `make warehouse NAME=lakehouse_climate`, then `make climate` | Spark: builds `climate.station_month` and `climate.station_normal` in `lakehouse_climate` from `lakehouse_full`'s RAW, which it only reads, writing only what changed. About 80 minutes. `ARGS=--explain` also prints Spark's plan of the monthly query. A run that would delete more than `LAKEHOUSE_MAX_DELETE_SHARE` (5%) of a table's rows is refused unless `ARGS=--allow-mass-delete`. |
 | `make climate-check` | Spark's monthly figures from `lakehouse`'s RAW (only read) into `lakehouse_climate`, compared with dbt's `fct_station_month`. Exits 1 if any station-month differs. Takes `ARGS=--allow-mass-delete` as `make climate` does. |
@@ -565,15 +572,16 @@ Other limitations:
   (`make spark-image`). They run in a throwaway warehouse `test_<hex>` that the session creates
   and deletes, on a fixture in NOAA's layout: two stations with observations, two years, and
   trimmed real reference files. They never read NOAA. At the end of the session the catalog
-  purges every table, and no file is left in the bucket.
+  purges every table, and no file is left in the bucket
+  ([measurements](docs/measurements.md#a-test-session-leaves-no-file-2026-12-08)).
 - **CI** (`.github/workflows/ci.yml`) runs them on every push, in three jobs: one runs lint and
   the unit tests; one starts the services and runs the integration tests that need no Spark; one
   builds the Spark image and runs the in-image tests and the Spark integration tests. The last two
   set `GHCN_SOURCE_ROOT=/nonexistent` so that a test reading the real source would fail.
 
-On 2026-12-06, on the measured machine: 156 unit tests in 5.60 s, 30 in-image tests in 27.23 s,
-66 integration tests without Spark in 228.17 s, and 22 with Spark in 542.86 s. On GitHub the three
-CI jobs took 27 s, 4 min 59 s and 7 min 29 s
+On 2026-12-08, on the measured machine: 173 unit tests in 6.06 s, 35 in-image tests in 31.85 s,
+66 integration tests without Spark in 176.49 s, and 25 with Spark in 543.10 s, which start 22
+Spark containers. On GitHub on 2026-12-06 the three CI jobs took 27 s, 4 min 59 s and 7 min 29 s
 ([measurements](docs/measurements.md#the-spark-image-the-test-suites-and-ci)).
 
 ## Documents

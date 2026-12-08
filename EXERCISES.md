@@ -329,11 +329,14 @@ snapshot kept.
    `with writer_lock(settings):`, since the runner takes the lock itself:
 
    ```python
+   assert settings.warehouse == "practice"
    print_maintenance(maintain(settings, apply=True, older_than=cutoff, keep=1))
    ```
 
    Run it from this session, where `settings` names the practice warehouse: `make maintain
-   ARGS=--apply` without the prefix would expire `lakehouse`'s snapshots, exercise 1's too.
+   ARGS=--apply` without the prefix would expire `lakehouse`'s snapshots, exercise 1's too. The
+   `assert` stops the block in any other session, such as exercise 1's, where `settings` names
+   `lakehouse`.
 
 - **Check:** your list and the audit agree: 2 files, the first builds' files of
   `stg_ghcn__observations` and `fct_daily_weather`. The audit's total, "expiry would free 2
@@ -364,9 +367,11 @@ env LAKEHOUSE_WAREHOUSE=practice GHCN_SOURCE_ROOT=$PWD/.tmp/fixture DAGSTER_HOME
 List the table's snapshots as in exercise 1, and read each one with `at (version => <id>)`: its
 rows, and those with `_deleted_at` null. Then choose a cutoff between the second and the third
 snapshot's `timestamp_ms` (UTC), keep 2, and say beforehand which snapshots that expires. Apply
-it to this table only, from the practice session, as in exercise 8:
+it to this table only, from the practice session, as in exercise 8 (the `assert` stops the block
+in any other session):
 
 ```python
+assert settings.warehouse == "practice"
 result = maintain(
     settings,
     apply=True,
@@ -433,9 +438,11 @@ runs. Over the full history the job takes about 80 minutes (`docs/measurements.m
 job over the full history"), so run it on something smaller: `lakehouse`'s RAW, 104,208,592
 rows, which it only reads, into the practice warehouse. Run it from the practice session, where
 `settings` names the practice warehouse as the target, and outside any
-`with writer_lock(settings):`, since the runner takes the lock itself:
+`with writer_lock(settings):`, since the runner takes the lock itself. The `assert` stops the
+block in any other session, where the job would write its tables to that session's warehouse:
 
 ```python
+assert settings.warehouse == "practice"
 import dataclasses
 import time
 from mini_lakehouse.spark_runtime import climate, print_climate
@@ -487,9 +494,11 @@ write nothing, so time those.
 A Spark job's container has a hard memory limit with no swap, `LAKEHOUSE_SPARK_MEMORY` (default
 3g). The JVM's heap, `LAKEHOUSE_SPARK_HEAP` (1g), is only a part of what counts against it. In
 the practice session, rerun the job with exercise 11's `run`, the limit lowered to 2g and then to
-1g. Never raise it above the default on this machine.
+1g. Never raise it above the default on this machine. The `assert` stops the block outside the
+practice session, as in exercise 11.
 
 ```python
+assert settings.warehouse == "practice"
 run(dataclasses.replace(settings, spark_memory="2g"))
 run(dataclasses.replace(settings, spark_memory="1g"))
 ```

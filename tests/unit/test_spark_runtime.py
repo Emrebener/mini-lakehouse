@@ -1,6 +1,7 @@
 import dataclasses
 import json
 import subprocess
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -15,6 +16,7 @@ from mini_lakehouse.spark_runtime import (
     catalog_conf,
     climate,
     maintain,
+    maintenance_line,
     parse_result,
     run_spark,
     spark_command,
@@ -218,6 +220,53 @@ def test_maintain_with_apply_is_refused_on_a_read_only_warehouse(S, fake_run):
     assert fake_run.calls == []
 
 
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"older_than": datetime(2026, 12, 6, tzinfo=UTC)},
+        {"keep": 1},
+        {"orphans_older_than": datetime(2026, 12, 6, tzinfo=UTC)},
+        {"tables": ["raw.ghcn_daily"]},
+    ],
+)
+def test_a_one_off_retention_on_the_main_warehouse_is_refused_unless_allowed(S, fake_run, override):
+    # A cutoff of now and keep 1, pasted into a session on the main warehouse, would expire
+    # nearly all of raw.ghcn_daily's snapshots for good.
+    main = dataclasses.replace(S, warehouse="lakehouse")
+    with pytest.raises(ValueError, match=r"main warehouse.*allow_main=True \(--allow-main\)"):
+        maintain(main, apply=True, **override)
+    assert fake_run.calls == []  # refused before Docker, the lock or the container
+    fake_run.stdout = 'RESULT {"job": "maintenance", "tables": []}\n'
+    maintain(main, apply=True, allow_main=True, **override)
+    assert "--apply" in fake_run.calls[-1].args[0]
+
+
+def test_the_retention_settings_and_a_dry_run_on_the_main_warehouse_need_no_flag(S, fake_run):
+    fake_run.stdout = 'RESULT {"job": "maintenance", "tables": []}\n'
+    main = dataclasses.replace(S, warehouse="lakehouse")
+    # What the op of weekly_spark_maintenance calls (defs/maintenance.py), and what
+    # `make maintain ARGS=--apply` does.
+    maintain(main, apply=True)
+    assert "--apply" in fake_run.calls[-1].args[0]
+    # A dry run only reads, whatever the retention.
+    maintain(main, older_than=datetime(2026, 12, 6, tzinfo=UTC), keep=1, tables=["raw.ghcn_daily"])
+    assert "--apply" not in fake_run.calls[-1].args[0]
+    # Another warehouse needs no flag.
+    maintain(S, apply=True, keep=1)
+    assert "--apply" in fake_run.calls[-1].args[0]
+
+
+def test_the_cli_passes_allow_main(S, fake_run, monkeypatch, capsys):
+    main = dataclasses.replace(S, warehouse="lakehouse")
+    monkeypatch.setattr(spark_runtime.Settings, "from_env", lambda: main)
+    fake_run.stdout = 'RESULT {"applied": true, "tables": []}\n'
+    with pytest.raises(ValueError, match="--allow-main"):
+        spark_runtime.main(["maintain", "--apply", "--keep", "1"])
+    assert fake_run.calls == []
+    assert spark_runtime.main(["maintain", "--apply", "--keep", "1", "--allow-main"]) == 0
+    assert "--apply" in fake_run.calls[-1].args[0]
+
+
 def test_the_cli_has_no_flag_for_recent_orphans(fake_run, capsys):
     with pytest.raises(SystemExit) as err:
         spark_runtime.main(["maintain", "--allow-recent-orphans"])
@@ -258,6 +307,38 @@ def test_the_cli_prints_a_line_per_table_and_a_total(S, fake_run, monkeypatch, c
         "Total, 2 tables: expiry would free 7 files, 12,445 bytes; 1 orphan file to remove. "
         "A dry run: nothing was changed (--apply deletes them)."
     )
+
+
+def test_an_applied_run_prints_the_snapshots_before_and_after_and_what_was_freed(capsys):
+    # The lines EXERCISES.md exercises 8 and 9 quote, and the op of weekly_spark_maintenance logs.
+    daily = {
+        "table": "raw.ghcn_daily",
+        "snapshots_before": 3,
+        "snapshots_after": 2,
+        "predicted_files": 0,
+        "predicted_bytes": 0,
+        "orphans": [],
+    }
+    fact = {
+        "table": "marts.fct_daily_weather",
+        "snapshots_before": 2,
+        "snapshots_after": 1,
+        "predicted_files": 1,
+        "predicted_bytes": 1234,
+        "orphans": ["s3://lakehouse/w/t/data/stray.parquet"],
+    }
+    assert maintenance_line(daily, applied=True) == (
+        "raw.ghcn_daily: 3 -> 2 snapshots; expiry freed 0 files, 0 bytes; 0 orphan files removed"
+    )
+    spark_runtime.print_maintenance({"applied": True, "tables": [daily, fact]})
+    assert capsys.readouterr().out.splitlines() == [
+        "raw.ghcn_daily: 3 -> 2 snapshots; expiry freed 0 files, 0 bytes; 0 orphan files removed",
+        (
+            "marts.fct_daily_weather: 2 -> 1 snapshots; expiry freed 1 file, 1,234 bytes; "
+            "1 orphan file removed"
+        ),
+        "Total, 2 tables: expiry freed 1 file, 1,234 bytes; 1 orphan file removed.",
+    ]
 
 
 def test_climate_reads_the_source_and_writes_the_target_under_the_lock(S, fake_run):

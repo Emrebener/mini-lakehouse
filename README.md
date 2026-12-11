@@ -579,9 +579,10 @@ Other limitations:
   builds the Spark image and runs the in-image tests and the Spark integration tests. The last two
   set `GHCN_SOURCE_ROOT=/nonexistent` so that a test reading the real source would fail.
 
-On 2026-12-08, on the measured machine: 173 unit tests in 6.06 s, 35 in-image tests in 31.85 s,
-66 integration tests without Spark in 176.49 s, and 25 with Spark in 543.10 s, which start 22
-Spark containers. On GitHub the same day the three CI jobs took 23 s, 4 min 45 s and 9 min 50 s
+On the measured machine: 174 unit tests in 9.18 s and 70 integration tests without Spark in
+257.24 s (2026-12-11), 35 in-image tests in 31.85 s and 25 integration tests with Spark in
+543.10 s, which start 22 Spark containers (2026-12-08). On GitHub, at the same commit as the
+first two, the three CI jobs took 27 s, 4 min 40 s and 11 min 39 s
 ([measurements](docs/measurements.md#the-spark-image-the-test-suites-and-ci)).
 
 ## Documents

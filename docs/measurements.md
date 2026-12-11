@@ -839,6 +839,16 @@ so a peak between samples is missed.
   and 11 min 42 s at baf1438 (run 48080380214, 2026-12-08), within its 20-minute limit.
 - **CI at commit 0f363d4,** run 48097653258 on GitHub, 2026-12-08: `unit` 23 s, `integration`
   4 min 45 s, `spark` 9 min 50 s (each job from its start to its end).
+- **The two suites that grew afterwards, 2026-12-11,** at commit 87b31e5, the merged state, which
+  added one unit test and four integration tests without Spark. Each ran alone, pytest's own
+  times, with other work open on the machine and the services started minutes before:
+  - unit (`make test`): 174 passed in 9.18 s;
+  - integration without Spark (`-m "integration and not spark"`): 70 passed in 257.24 s.
+
+  The in-image tests (35) and the integration tests with Spark (25) did not change and were not
+  run again.
+- **CI at commit 87b31e5,** run 48128321299 on GitHub, 2026-12-08: `unit` 27 s, `integration`
+  4 min 40 s, `spark` 11 min 39 s (each job from its start to its end).
 
 ### A test session leaves no file (2026-12-08)
 
